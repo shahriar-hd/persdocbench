@@ -200,7 +200,8 @@ def digit_style(text: str) -> str:
 # reason these are a hard gate: a leaked instruction string in ground truth is
 # unrecoverable once it is in a benchmark.
 _PERSIAN_ECHO = re.compile(
-    r"(حتما|بله،? این متن|به شکل زیر|متن زیر (?:است|را)|در ادامه (?:متن|می‌آید)|"
+    r"(حتماً?[!،,]?\s*(?:این متن|متن زیر|متن را|همین متن|در ادامه)|بله،? این متن|"
+    r"به شکل زیر|متن زیر (?:است|را)|در ادامه (?:متن|می‌آید)|"
     r"خوشحال می‌شوم|امیدوارم (?:این|کمک)|اگر (?:سوال|سؤال) دیگری)"
 )
 _ENGLISH_ECHO = re.compile(
@@ -260,6 +261,12 @@ def find_echo(text: str) -> list[str]:
     "حتماً" or "یعنی" that legitimately appears in the body of expert prose.
     Measured on the third live batch: 9 of 23 outputs were hard-rejected, all on
     single mid-text words; none of them were actually assistant responses.
+
+    A bare "حتماً" is not enough either: in a comic page of eight one-line bubbles
+    every line sits inside the opening window, so "حتماً" as an ordinary reply was
+    rejected as an echo (six of the six echo rejects in the D54 regeneration). The
+    echo form is the *phrase* that announces the task — "حتماً، این متن..." — so the
+    adverb only counts when a task-shaped continuation follows it.
     """
     tokens = words(text)
     if not tokens:
@@ -280,6 +287,7 @@ def evaluate(
     min_numeric_density: float = 0.0,
     sentence_words_range: tuple[float, float] | None = None,
     check_sentence_length: bool = True,
+    min_words: int = 40,
 ) -> GateReport:
     """Apply the deterministic content gates and return a verdict.
 
@@ -302,7 +310,7 @@ def evaluate(
         reasons.append("banned_lay_pattern")
     if echo_hits:
         reasons.append("assistant_echo")
-    if wc and wc < 40:
+    if wc and wc < min_words:
         reasons.append("too_short")
     if lexicon and term_d < min_term_density:
         reasons.append("low_terminology_density")

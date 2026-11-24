@@ -287,6 +287,11 @@ class Dispatcher:
                 min_term_density=self.min_term_density,
                 min_numeric_density=self.min_numeric_density,
                 sentence_words_range=self.sentence_words_range,
+                # A domain may declare its own length floor (D54: a comic page of eight
+                # one-line bubbles is shorter than a prose page, and the global floor
+                # rejected it as too_short). Request-scoped, so one batch can carry
+                # domains with different floors.
+                min_words=int(str(req.meta.get("min_words") or 40)),
             )
             self.stats.tokens += int((resp.usage or {}).get("total_tokens", 0))
             if report.verdict == "reject":

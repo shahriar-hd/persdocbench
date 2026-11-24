@@ -40,7 +40,7 @@ import os
 import random
 import sys
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -229,41 +229,179 @@ def partition(units: list[Unit], *, workers: int, index: int) -> list[Unit]:
 # --------------------------------------------------------------------------
 # prompt
 # --------------------------------------------------------------------------
+DEFAULT_LENGTH_NOTE = """طول متن: بدنهٔ متن (بدون سرتیتر و بدون ردیف‌های جدول) باید دست‌کم
+{target_min} واژه و حداکثر {body_words_max} واژه باشد. نوشته‌های کوتاه‌تر از
+{target_min} واژه در بازبینی پذیرفته نمی‌شوند؛ متن کوتاه یعنی جزئیات فنیِ
+بخش‌های موجود ناقص است، نه اینکه باید بخش تازه‌ای یا حاشیه‌ای اضافه شود."""
+
+
+def domain_length_band(domain: str, prm: Mapping[str, Any]) -> tuple[float, float]:
+    """(min, max) body words for a domain, falling back to the global band."""
+    ds = ((prm.get("domain_spec") or {}).get(domain) or {}).get("length") or {}
+    length = prm.get("length") or {}
+    lo = float(ds.get("body_words_min", length.get("body_words_min", 0)) or 0)
+    hi = float(ds.get("body_words_max", length.get("body_words_max", 0)) or 0)
+    return lo, hi
+
+
+def domain_min_words(domain: str, prm: Mapping[str, Any]) -> int:
+    """Hard ``too_short`` floor for a domain.
+
+    The prose default is 40 words. A domain that declares a lower band (D54: a comic
+    page of short bubbles) gets its own floor, never one above the prose floor — so a
+    long-form domain cannot gain a stricter floor by accident from its band.
+    """
+    lo, _ = domain_length_band(domain, prm)
+    return int(min(40, lo)) if lo else 40
+
+
+def _variation_line(unit_id: str, variation: Mapping[str, Any]) -> str:
+    """One deterministic variation line from a per-domain pool (D54).
+
+    Without it every comic page opened with the same two characters and the same
+    first line: the model has no memory of the other pages, so 353 pages collapsed
+    onto one template. The pool is indexed by a hash of the unit id, which is stable
+    for a given plan and different for every unit.
+    """
+    if not variation:
+        return ""
+    seed = int.from_bytes(hashlib.sha256(unit_id.encode()).digest()[:8], "big")
+    parts: list[str] = []
+    names = [str(n) for n in (variation.get("names") or [])]
+    if names:
+        start = seed % len(names)
+        cast = [names[(start + i) % len(names)] for i in range(min(3, len(names)))]
+        parts.append("شخصیت‌های این صفحه (فقط همین نام‌ها): " + "، ".join(cast))
+    labelled = (
+        ("beats", "وضعیت آغازین"),
+        ("settings", "مکان و زمان"),
+        ("tones", "حال‌و‌هوا"),
+        ("cta", "فراخوان اقدام"),
+        ("offers", "پیشنهاد ویژه"),
+        ("brands", "نام برند"),
+    )
+    for i, (key, label) in enumerate(labelled):
+        pool = [str(p) for p in (variation.get(key) or [])]
+        if pool:
+            parts.append(f"{label}: {pool[(seed // (2 ** (i + 1))) % len(pool)]}")
+    return "\n".join(parts)
+
+
 def build_prompt(
     unit: Unit, reg: dict[str, Any], prm: dict[str, Any], *, json_mode: bool = True
 ) -> tuple[str, str]:
-    """Return (system, user) for one unit. No randomness: same unit, same prompt."""
+    """Return (system, user) for one unit. No randomness: same unit, same prompt.
+
+    A domain listed in ``prompts_v1.domain_spec`` (D54: manga dialogue, poster display
+    copy) replaces the global specialist-prose spec: its own voice, length band, section
+    list and output contract. The global spec is written for technical prose and, applied
+    to a poster or a comic page, produced a report on a poster layout and clinical
+    paragraphs inside speech bubbles.
+    """
     domain = reg["domains"][unit.domain]
     dlabel = prm["domain_labels"][unit.domain]
     rphrase = prm["register_phrasing"][unit.register]
     sf_label = prm["subject_field_labels"][unit.subject_field]
-    lex = list(reg["subject_fields"][unit.subject_field].get("lexicon_seed", []))
+    ds = (prm.get("domain_spec") or {}).get(unit.domain) or {}
+    lex = (
+        []
+        if ds.get("lexicon") == "none"
+        else list(reg["subject_fields"][unit.subject_field].get("lexicon_seed", []))
+    )
     banned = list(reg["banned_patterns"].get("fa", [])) + list(
         reg["banned_patterns"].get("definition_copulas_fa", [])
     )
-    elements = "، ".join(
-        f"{dlabel['element_labels'].get(e, e)} (role: {e})"
-        for e in domain["required_elements"]
-    )
+    if ds.get("content_kind") == "dialogue":
+        # D49 keeps the definition copulas a hard reject for every domain, so the hint
+        # must list them here too: hiding a rule the gate still enforces would only make
+        # the model fail more often, with no way to know why.
+        banned = list(reg["banned_patterns"].get("fa", [])) + list(
+            reg["banned_patterns"].get("definition_copulas_fa", [])
+        )
+    banned += list(ds.get("banned_extra", []))
+    element_ids = list(ds.get("elements") or domain["required_elements"])
+    if unit.image_slot and "figure" not in element_ids:
+        # The element list is the only part of the prompt the contract is really built
+        # from ("بخش‌های لازم، به همین ترتیب"). An image page that does not name the
+        # image among its parts dropped it 60% of the time even when the contract and a
+        # prose instruction both asked for it (D54).
+        element_ids.append("figure")
+    labels = {
+        **dlabel["element_labels"],
+        "figure": str(prm.get("figure_element_label", "")),
+    }
+    elements = "، ".join(f"{labels.get(e, e)} (role: {e})" for e in element_ids)
     angle = next(a["fa"] for a in prm["angles"] if a["id"] == unit.angle)
-    length = prm["length"]
+    length = ds.get("length") or prm["length"]
+    variation_line = _variation_line(unit.unit_id, ds.get("variation") or {})
+    extra_rules = "".join(f"\n{rule}" for rule in ds.get("rules", []))
+    if variation_line:
+        extra_rules += "\n" + variation_line
+    # A dialogue or display-copy page is not explained to a reader: the whole
+    # "define the terminology" family of instructions produces exactly the report
+    # voice these two domains must not have.
+    kind = str(ds.get("content_kind") or "")
+    reader_assumes = str(ds.get("audience_fa") or rphrase["reader_assumes_fa"])
+    if "defines_terms" in ds:
+        defines_terms = str(ds["defines_terms"])
+    elif kind in ("dialogue", "display_copy"):
+        defines_terms = ""
+    else:
+        defines_terms = rphrase["defines_terms_line"]
+    register_fa = str(ds.get("register_fa") or rphrase["register_fa"])
 
     system = prm["system"].format(
         domain_fa=dlabel["fa"],
         subject_field_fa=sf_label,
-        register_fa=rphrase["register_fa"],
+        register_fa=register_fa,
     )
-    figure_line = prm.get("figure_instruction", "") if unit.image_slot else ""
+    if ds.get("voice"):
+        system = str(ds["voice"]).format(
+            domain_fa=dlabel["fa"],
+            subject_field_fa=sf_label,
+            register_fa=register_fa,
+        )
+    figure_line = ""
+    if unit.image_slot:
+        # In JSON mode the image must be a block, not a marker buried in a sentence:
+        # a "[FIG: ...]" inside body_copy is invisible to the renderer, which needs a
+        # (type, caption) block to place a real image (D40/D46). A domain may describe
+        # its own image (D54: a comic panel and a poster's main image are not diagrams);
+        # the generic prose line is for technical documents only.
+        key = "figure_block_instruction" if json_mode else "figure_instruction"
+        figure_line = str(ds.get(key) or prm.get(key, ""))
     table_line = (
         prm.get("table_instruction", "") if domain.get("tables_expected", 0) else ""
     )
-    json_line = prm.get("json_instruction", "") if json_mode else ""
+    json_line = (
+        (ds.get("output_contract") or prm.get("json_instruction", ""))
+        if json_mode
+        else ""
+    )
+    if json_mode and unit.image_slot:
+        # Append the required member to the contract itself. Describing it in prose is
+        # not enough: the contract lists "figure" as one of several possible shapes, and
+        # a page whose element list has no figure dropped it (D54: 728 of 1,783 image
+        # slots in the 14 prose domains).
+        hint = str(prm.get("figure_contract_hint") or "")
+        if hint:
+            json_line = json_line + "\n" + hint
+    # The template carries two prose-shaped fixed paragraphs; a domain may replace
+    # either with its own wording (D54). Both are pre-formatted so the outer format
+    # call never sees a stray brace.
+    length_note = str(ds.get("length_note") or DEFAULT_LENGTH_NOTE).format(
+        target_min=length.get("target_min", length["body_words_min"]),
+        body_words_max=length["body_words_max"],
+    )
+    angle_line = str(ds.get("angle_line") or "زاویهٔ این نمونه: {angle_fa}").format(
+        angle_fa=angle
+    )
     user = prm["user"].format(
         domain_fa=dlabel["fa"],
         subject_field_fa=sf_label,
-        register_fa=rphrase["register_fa"],
-        reader_assumes_fa=rphrase["reader_assumes_fa"],
-        defines_terms_line=rphrase["defines_terms_line"],
+        register_fa=register_fa,
+        reader_assumes_fa=reader_assumes,
+        defines_terms_line=defines_terms,
         elements_fa=elements,
         body_words_min=length["body_words_min"],
         body_words_max=length["body_words_max"],
@@ -271,11 +409,18 @@ def build_prompt(
         numeric_policy_fa=prm["numeric_policy_phrasing"][domain["numeric_policy"]],
         digit_style_fa=prm["digit_styles"][unit.digit_style]["label_fa"],
         angle_fa=angle,
+        angle_line=angle_line,
+        length_note=length_note,
         figure_line=figure_line,
         table_line=table_line,
         lexicon_hint="، ".join(lex) if lex else "—",
         banned_hint="؛ ".join(banned[:14]),
-        json_instruction=json_line,
+        output_mode_line=str(
+            (prm.get("output_mode_phrasing") or {}).get(
+                "json" if json_mode else "text", ""
+            )
+        ),
+        json_instruction=json_line + extra_rules,
     )
     return system, user
 
@@ -395,7 +540,11 @@ async def dispatch(
                 ],
             },
             variant=unit.unit_id,
-            meta={**unit.meta(), "system_sha256": text_sha256(system)},
+            meta={
+                **unit.meta(),
+                "system_sha256": text_sha256(system),
+                "min_words": domain_min_words(unit.domain, prm),
+            },
         )
 
     def decode_answer(raw: str, req: Request) -> tuple[str, dict[str, Any] | None]:
@@ -593,6 +742,7 @@ def apply_register_thresholds(
     r1 = reg["checks"]["R1_terminology_density"]["min"]
     r5 = reg["checks"]["R5_complexity"]
     r3 = reg["checks"]["R3_numeric_density"]["min_by_policy"]
+    domain_spec = (prm or {}).get("domain_spec") or {}
     lo = float(prm["length"]["body_words_min"]) if prm else 0.0
     hi = float(prm["length"]["body_words_max"]) if prm else 0.0
     for rec in records:
@@ -602,19 +752,36 @@ def apply_register_thresholds(
         # numeric_density is already expressed per 80 words, the same unit the
         # threshold is stated in; the previous comparison multiplied it by 80 again
         # and flagged every sample in the batch.
-        domain_cfg = reg["domains"].get(str(rec.get("domain")), {})
+        domain = str(rec.get("domain"))
+        domain_cfg = reg["domains"].get(domain, {})
+        ds = domain_spec.get(domain) or {}
+        waivers = set(ds.get("waivers") or [])
+        band_lo, band_hi = domain_length_band(domain, prm) if prm else (lo, hi)
         need_num = float(r3.get(domain_cfg.get("numeric_policy", "moderate"), 0.0))
         flags = []
-        if gate.get("term_density", 0.0) < need:
+        if (
+            "R1_terminology_density" not in waivers
+            and gate.get("term_density", 0.0) < need
+        ):
             flags.append("R1_below_min")
-        if not (r5["min"] <= gate.get("mean_sentence_words", 0) <= r5["max"]):
+        if "R5_complexity" not in waivers and not (
+            r5["min"] <= gate.get("mean_sentence_words", 0) <= r5["max"]
+        ):
             flags.append("R5_out_of_band")
-        if lo and not (lo * 0.9 <= gate.get("words_body", 0) <= hi * 1.1):
+        if band_lo and not (band_lo * 0.9 <= gate.get("words_body", 0) <= band_hi * 1.1):
             flags.append("length_out_of_band")
-        if need_num and gate.get("num_density", 0.0) < need_num:
+        if (
+            "R3_numeric_density" not in waivers
+            and need_num
+            and gate.get("num_density", 0.0) < need_num
+        ):
             flags.append("R3_below_min")
         gate["soft_flags"] = flags
         gate["thresholds_source"] = "configs/content/register_v1.yaml (uncalibrated)"
+        if waivers:
+            gate["waived_checks"] = sorted(waivers)
+        if ds.get("length"):
+            gate["length_band"] = [band_lo, band_hi]
         rec["gate"] = gate
 
 
@@ -632,6 +799,23 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=None, help="hard cap on dispatched units"
     )
     ap.add_argument("--domain", action="append", help="restrict to a domain (repeatable)")
+    ap.add_argument(
+        "--only-domain",
+        action="append",
+        help=(
+            "dispatch only these domains of the *full* plan; the plan itself is "
+            "unchanged, so unit ids stay identical to a full run (used to "
+            "regenerate one domain's content without renumbering the corpus)"
+        ),
+    )
+    ap.add_argument(
+        "--only-unit",
+        action="append",
+        help=(
+            "dispatch only these unit ids (repeatable). Used to repair specific units "
+            "after an audit — a missing figure, a rejected unit — without a full pass"
+        ),
+    )
     ap.add_argument(
         "--subject-field", action="append", help="restrict to a subject field"
     )
@@ -702,6 +886,20 @@ def main(argv: list[str] | None = None) -> int:
         if not 0 <= args.worker_index < args.workers:
             raise SystemExit("--worker-index must be in [0, --workers)")
         units = partition(units, workers=args.workers, index=args.worker_index)
+    if args.only_domain:
+        # Dispatch filter, applied *after* the plan is built: --domain changes the plan
+        # (and therefore the unit ids), --only-domain does not. This is how one domain's
+        # content is regenerated without renumbering the whole corpus.
+        keep = set(args.only_domain)
+        units = [u for u in units if u.domain in keep]
+        if not units:
+            raise SystemExit(f"--only-domain selected nothing: {sorted(keep)}")
+    if args.only_unit:
+        want = set(args.only_unit)
+        units = [u for u in units if u.unit_id in want]
+        got = {u.unit_id for u in units}
+        if got != want:
+            raise SystemExit(f"unknown unit id(s): {sorted(want - got)}")
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.out) if args.out else ROOT / "data" / "interim" / "gen" / stamp

@@ -54,13 +54,10 @@ user: |
 
   بخش‌های لازم (به همین ترتیب): {elements_fa}
 
-  طول متن: بدنهٔ متن (بدون سرتیتر و بدون ردیف‌های جدول) باید دست‌کم
-  {target_min} واژه و حداکثر {body_words_max} واژه باشد. نوشته‌های کوتاه‌تر از
-  {target_min} واژه در بازبینی پذیرفته نمی‌شوند؛ متن کوتاه یعنی جزئیات فنیِ
-  بخش‌های موجود ناقص است، نه اینکه باید بخش تازه‌ای یا حاشیه‌ای اضافه شود.
+  {length_note}
   سیاست عددی: {numeric_policy_fa}
   سبک رقم: {digit_style_fa}
-  زاویهٔ این نمونه: {angle_fa}
+  {angle_line}
   {figure_line}
   {table_line}
 
@@ -70,7 +67,7 @@ user: |
   هرگز این عبارت‌ها را به‌کار نبرید:
   {banned_hint}
 
-  خروجی فقط متن سند است و با نخستین جملهٔ محتوایی آغاز می‌شود.
+  {output_mode_line}
   {json_instruction}
 
 # D46 (user, 2026-11-20): the provider must answer with JSON, not free prose.
@@ -101,9 +98,47 @@ json_instruction: |
   ۲. «text» فقط محتوای سند است؛ با نام بخش، برچسب، دو نقطهٔ آغازین یا شمارهٔ بخش شروع نمی‌شود.
   ۳. هر جدول با کلیدهای "header" و "rows" می‌آید، نه به‌صورت متن با کاراکتر «|».
   ۴. برای هر تصویر یک عضو از نوع "figure" با کپشن کامل بیاورید، نه نشانهٔ متنی.
-  ۵. هیچ کلید اضافه‌ای اضافه نکنید و شرحی بیرون از JSON ننویسید.
+  ۵. «heading» فقط سرتیتر کوتاه بخش است (حداکثر ۸ واژه)؛ متن هر بخش در یک عضو جدا از نوع "paragraph" می‌آید و هرگز داخل "heading" نوشته نمی‌شود.
+  ۶. هیچ کلید اضافه‌ای اضافه نکنید و شرحی بیرون از JSON ننویسید.
 # D37 hook: shown only when the planner gave this unit an image slot. The
 # content stays pure text; [FIG: ...] is a renderer placeholder.
+# D54: in JSON mode these two lines replace the free-prose wording below, which asked
+# for an inline "[FIG: ...]" marker and "|" table rows. Models followed it literally,
+# which is why a poster body ended with "... [FIG: نمودار] کپشن: ..." as prose while the
+# renderer needs a block to place anything.
+figure_block_instruction: >-
+  این صفحه یک تصویر دارد و آوردنش الزامی است: یک عضو جدا از نوع "figure" با کپشن
+  یک‌خطی در آرایهٔ blocks، نزدیک بخشی که به آن مربوط است (نمودار، شکل فنی، نقشه یا
+  عکس مستند). اگر این عضو را نیاورید، صفحه ناقص تحویل داده شده است. نشانهٔ [FIG: ...]
+  در متن پاراگراف ممنوع است.
+table_block_instruction: >-
+  این سند باید دست‌کم یک جدول داشته باشد و جدول فقط به‌صورت یک عضو از نوع "table" با
+  کلیدهای "header" و "rows" می‌آید؛ نوشتن سطر با کاراکتر «|» در متن ممنوع است. بدنهٔ متن
+  (بدون جدول) همچنان باید محدودهٔ واژهٔ خواسته‌شده را داشته باشد.
+# D54: a prose line asking for an image was not enough. The global JSON contract
+# lists "figure" as *one of the possible* block shapes, so a page whose elements
+# do not include a figure simply omitted it (728 of 1,783 image slots). Appending
+# the member to the contract itself is what made manga and poster reach 100%.
+# The element list is what the contract is actually built from ("بخش‌های لازم، به همین
+# ترتیب"), so an image page names the image as one of its required parts (D54).
+figure_element_label: تصویر
+# D54: prose domains dropped the figure block even when both the contract and a prose
+# instruction demanded it (728 of 1,783 image slots). The caption is therefore asked for
+# as its own one-line turn and appended to the accepted record (scripts/add_figure_captions.py).
+figure_caption_system: |-
+  تو نویسندهٔ کپشن تصویر برای صفحه‌های یک پیکرهٔ سند فارسی هستی. تنها یک خط کپشن
+  می‌نویسی: بدون عنوان، بدون توضیح، بدون گیومه، بدون برچسب [FIG: ...] و بدون
+  هیچ متنی پیش یا پس از آن.
+figure_caption_user: |-
+  این صفحه از یک سند در حوزهٔ {domain_fa} است.
+  عنوان سند: {title}
+  موضوع: {subject_field_fa}
+  یک کپشن یک‌خطی فارسی بنویس (۶ تا ۱۴ واژه) که بگوید تصویر این صفحه چه چیزی را
+  نشان می‌دهد: نمودار، شکل فنی، نقشه یا عکس مستند، مرتبط با همین موضوع.
+figure_contract_hint: >-
+  این عضو برای این صفحه الزامی است و باید در آرایهٔ blocks بیاید (یک بار، نزدیک بخشی
+  که تصویر به آن مربوط است):
+  - {"type": "figure", "role": "figure", "caption": "<شرح یک‌خطی تصویر>"}
 figure_instruction: >-
   این صفحه باید یک تصویر مرتبط با موضوع داشته باشد (نمودار، شکل فنی یا نقشه).
   محل تصویر را در متن با برچسب [FIG: شرح یکخطی تصویر] مشخص کنید و زیر آن یک
@@ -322,3 +357,147 @@ subject_field_labels:
   general_administration: "اداری و سازمانی"
   computer_science: "رایانش و نرمافزار"
   agriculture_environment: "کشاورزی و محیطزیست"
+
+# ---------------------------------------------------------------------------
+# Per-domain content contract (D54)
+# ---------------------------------------------------------------------------
+# The spec above is written for one kind of document: Persian specialist prose
+# ("متن گزارشی، نه تبلیغی"). Applied to a poster or a comic page it produced exactly
+# the wrong artefact — a credit-risk report with a poster layout, and clinical
+# paragraphs inside manga speech bubbles. Where a domain appears here, these values
+# override the global spec:
+#   voice            replaces `system`
+#   length           replaces the global `length` band
+#   output_contract  replaces `json_instruction`
+#   rules / banned_extra are appended to the user prompt
+#   elements         narrows the section list; `lexicon: none` switches the
+#                    terminology hint off (R1/R3 become advisory waivers)
+domain_spec:
+  manga:
+    content_kind: dialogue
+    audience_fa: خوانندهٔ عادی و علاقه‌مند به داستان مصور، نه متخصص
+    elements: [page_title, dialogue_bubbles, narration_boxes, sound_effects]
+    length: {body_words_min: 20, body_words_max: 90, target_min: 30}
+    lexicon: none
+    # R5 (mean words per sentence) and R1/R3 are prose metrics: a speech bubble is
+    # one short spoken line, so those bands do not apply and the flags are noise.
+    waivers: [R1_terminology_density, R3_numeric_density, R5_complexity]
+    # D54: the model sees one page at a time and has no memory of the previous 352,
+    # so without a per-unit hint every page opened with the same two characters and
+    # the same first line. One value per pool is chosen by a hash of the unit id.
+    variation:
+      names: [آرمان, سارا, نیما, رها, کیان, مهسا, بهرام, لیلا, داریوش, شیرین, وحید, نگار]
+      beats: [یک کشف غیرمنتظره, یک تصمیم دشوار, یک هشدار جدی, یک شوخی ناگهانی, یک ورود غیرمنتظره, یک اعتراف, یک توطئهٔ کوچک, یک قهر و آشتی, یک آزمون سرنوشت‌ساز, یک نقشهٔ نیمه‌کاره]
+      settings: [کوچهٔ قدیمی محله, حیاط مدرسه, ایستگاه قطار شهری, مغازهٔ کوچک سرِ خیابان, پشت‌بام خانه, پارک شهر, راهرو بیمارستان, کتابخانهٔ دانشگاه, کارگاه فنی, بازار سنتی]
+      tones: [پرهیجان و اکشن, رازآلود و آرام, طنزآمیز و شاد, احساسی و دلگیر, پرماجرا و سریع]
+    voice: |
+      شما دیالوگ‌نویس کمیک و مانگای فارسی هستید. صفحهٔ شما یک صفحهٔ داستانی مصور است؛
+      نه متنی دربارهٔ مانگا، نه متن تخصصی. خواننده فقط حباب‌های گفتگو، جعبه‌های روایت و
+      افکت‌های صوتی را می‌بیند.
+
+      قواعد قطعی:
+      ۱. هر حباب یک گفتهٔ کوتاه است: یک تا ده واژه، گفتاری و طبیعی.
+      ۲. گفتگو رفت‌و‌برگشت دارد: هر خط به خط پیشین واکنش نشان می‌دهد (پرسش، پاسخ، هشدار، تعجب).
+         هیچ پاراگراف توضیحی ننویسید و در بیشتر حباب‌ها نام گوینده یا مخاطب را تکرار نکنید.
+      ۳. برای هر شخصیت یک نام مشخص بگذارید و همان نام را در صفحه تکرار کنید.
+      ۴. دست‌کم دو افکت صوتی کوتاه بنویسید («بنگ!»، «ووووش»، «تقتق»).
+      ۵. هرگز دربارهٔ خودِ مانگا، ژاپن، سبک یا تاریخچهٔ آن حرف نزنید.
+      ۶. هیچ اصطلاح تخصصی، عدد آماری یا ارجاع نهادی در دیالوگ نیاورید.
+    banned_extra: [در این مانگا, این صفحهٔ مانگا, ژاپنی: 漫画, این کمیک, مانگای ژاپنی]
+    rules:
+      - شمارهٔ پنل در role می‌آید، نه در متن؛ تصویر، اگر خواسته شده، یک عضو figure جداست.
+      - جملهٔ روایت حداکثر یک خط و فقط برای زمان و مکان است.
+    # D54: the generic figure line asked for a technical diagram, and 119 of the 374
+    # manga pages with an image slot produced no figure block at all. The comic page
+    # needs a panel description, stated as required.
+    figure_block_instruction: >-
+      این صفحه یک قاب تصویری دارد: یک عضو جدا از نوع "figure" با کپشن یک‌خطی که
+      صحنهٔ همین صفحه را توصیف می‌کند (نه نمودار، نه جدول، نه شکل فنی). آوردن این
+      عضو الزامی است؛ نشانهٔ [FIG: ...] در هیچ متنی نوشته نمی‌شود.
+    # The prose length note speaks about "technical details of the existing
+    # sections" and the angle catalogue is written for documents with an
+    # implementation method. Neither means anything on a comic page.
+    length_note: |
+      طول متن: مجموع گفته‌های حباب‌ها دست‌کم {target_min} واژه و حداکثر {body_words_max}
+      واژه باشد. صفحهٔ کوتاه‌تر یعنی گفتگو نیمه‌کاره مانده است؛ هر حباب یک گفتهٔ کامل
+      است و برای رسیدن به طول، حباب تازه اضافه می‌شود، نه پاراگراف توضیحی.
+    angle_line: "زاویهٔ این صفحه: یک گفت‌وگوی رفت‌وبرگشتی کوتاه."
+    output_contract: |
+      قالب خروجی — الزامی: تنها یک شیء JSON.
+      {
+        "title": "<نام داستان یا عنوان فصل، اگر صفحه عنوان دارد>",
+        "blocks": [
+          {"type": "dialogue", "role": "dialogue_bubbles", "items": ["<آهای کمک>", "<سوبرمن تو برگشتی؟>"]},
+          {"type": "list", "role": "narration_boxes", "items": ["<یک خط روایت: زمان و مکان>"]},
+          {"type": "list", "role": "sound_effects", "items": ["<بنگ!>", "<ووووش>"]},
+          {"type": "figure", "role": "figure", "caption": "<شرح یک‌خطی تصویر، فقط اگر درخواست شده است>"}
+        ]
+      }
+      هر عضو items یک گفتهٔ کامل است، نه بخشی از یک جمله؛ تعداد دیالوگ‌ها بین ۶ و ۱۴ باشد.
+      اگر «عنوان صفحه» لازم نیست، کلید title را ننویسید.
+      اگر تصویر درخواست نشده، عضو figure را نیاورید؛ نشانهٔ [FIG: ...] در هیچ حالتی نوشته نمی‌شود.
+  poster:
+    content_kind: display_copy
+    audience_fa: رهگذر و مشتری بالقوه، نه کارشناس
+    elements: [headline, subheadline, body_copy, call_to_action, event_details, fine_print]
+    length: {body_words_min: 20, body_words_max: 90, target_min: 35}
+    lexicon: none
+    # A poster line is short display copy; the prose density metrics do not apply.
+    waivers: [R1_terminology_density, R3_numeric_density, R5_complexity]
+    # D54: keeps the call to action and the offer from being identical on every poster.
+    variation:
+      cta: [همین امروز سفارش دهید, همین حالا ثبت‌نام کنید, سریع‌تر اقدام کنید, جای خود را رزرو کنید, به ما بپیوندید, همین امشب تماس بگیرید, همین حالا خرید کنید, فرصت را از دست ندهید]
+      offers: [ارسال رایگان برای سفارش‌های بالای ۵۰۰ هزار تومان, ۳۰ درصد تخفیف تا پایان هفته, تضمین بازگشت وجه تا ۷ روز, هدیهٔ ویژهٔ مشتریان جدید, دو هفته استفادهٔ آزمایشی رایگان, بستهٔ خانوادگی با ۲۵ درصد تخفیف]
+      tones: [صمیمی و صریح, شاد و پرانرژی, معتبر و رسمی, علمی و قابل‌اعتماد]
+    voice: |
+      شما نویسندهٔ تبلیغات و پوسترساز فارسی هستید. متن شما روی یک پوستر چاپ می‌شود،
+      پس کوتاه، مشخص و تبلیغی است — نه گزارش، نه مقاله و نه متن اداری.
+
+      قواعد قطعی:
+      ۱. یک محصول، خدمت یا رویداد مشخص با نام واقعی‌نما انتخاب کنید و همان را معرفی کنید.
+      ۲. «title» یک عبارت کوتاه و گیرا (حداکثر ۶ واژه) و «subtitle» یک وعدهٔ روشن
+         (حداکثر ۱۲ واژه) است.
+      ۳. body_copy حداکثر سه جملهٔ کوتاه با مزیت‌های ملموس، عدد و قیمت.
+      ۴. call_to_action یک فعل امری کوتاه است («همین امروز رزرو کنید»).
+      ۵. event_details تاریخ، ساعت، نشانی یا تلفن است.
+      ۶. fine_print یک تا دو خط ریز (شرط، محدودیت یا اعتبار).
+      ۷. گزارش‌نویسی، لحن اداری و واژه‌های تخصصی مالی ممنوع است.
+    banned_extra: [در این پوستر, این پوستر, متن گزارش, لحن اداری]
+    rules:
+      - لحن جمله‌ها دوم‌شخص و دعوتی است («شما»، «همین حالا»)، نه سوم‌شخص گزارشی.
+      - هر عدد باید مصرف‌کننده را قانع کند (تخفیف، مدت، ظرفیت، قیمت).
+    # D54: same reason as manga — the poster's main image is not a technical diagram,
+    # and the conditional wording in the contract was read as "no figure needed".
+    figure_block_instruction: >-
+      این پوستر یک تصویر اصلی دارد: یک عضو جدا از نوع "figure" با کپشن یک‌خطی که
+      تصویر اصلی پوستر را توصیف می‌کند (محصول، چهره یا صحنه)، نه نمودار. آوردن این
+      عضو الزامی است؛ نشانهٔ [FIG: ...] در هیچ متنی نوشته نمی‌شود.
+    # Same reason as manga: the prose note and the angle catalogue do not describe
+    # display copy.
+    length_note: |
+      طول متن: مجموع نوشته‌های پوستر دست‌کم {target_min} واژه و حداکثر {body_words_max}
+      واژه باشد. هر خط کوتاه، مشخص و قابل خواندن از فاصلهٔ چند متر است؛ برای رسیدن
+      به طول، یک مزیت یا جزئیات تازه اضافه می‌شود، نه جملهٔ گزارشی.
+    angle_line: "زاویهٔ این پوستر: یک پیشنهاد روشن و قابل اقدام برای مخاطب."
+    output_contract: |
+      قالب خروجی — الزامی: تنها یک شیء JSON.
+      {
+        "title": "<تیتر کوتاه پوستر، مثلاً: محصولات آرایشی و بهداشتی>",
+        "subtitle": "<زیرتیتر، مثلاً: برندِ برگزیدهٔ ماسک صورت و شامپو با ارسال رایگان>",
+        "blocks": [
+          {"type": "paragraph", "role": "body_copy", "text": "<دو یا سه جملهٔ کوتاه با مزیت و قیمت>"},
+          {"type": "paragraph", "role": "call_to_action", "text": "<همین امروز سفارش دهید>"},
+          {"type": "field", "role": "event_details", "label": "<تاریخ، ساعت، نشانی یا تلفن>", "value": "<مقدار>"},
+          {"type": "paragraph", "role": "fine_print", "text": "<یک خط شرط، محدودیت یا اعتبار>"},
+          {"type": "figure", "role": "figure", "caption": "<شرح یک‌خطی تصویر، فقط اگر درخواست شده است>"}
+        ]
+      }
+      هر نقش دقیقاً یک بار بیاید. اگر تصویر درخواست نشده، عضو figure را نیاورید؛ نشانهٔ
+      [FIG: ...] در هیچ حالتی، نه در body_copy و نه بیرون از JSON، نوشته نمی‌شود.
+
+# D54: the sentence above was a leftover from the free-prose era and contradicted the
+# JSON contract (it asked for plain text immediately above "return exactly one JSON
+# object"). Which line appears now depends on the output format actually requested.
+output_mode_phrasing:
+  json: خروجی فقط یک شیء JSON است و هیچ متن دیگری بیرون از آن نوشته نمی‌شود.
+  text: خروجی فقط متن سند است و با نخستین جملهٔ محتوایی آغاز می‌شود.

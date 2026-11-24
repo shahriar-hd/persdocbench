@@ -1,0 +1,271 @@
+#!/usr/bin/env python
+"""Turn a Gate-4 render directory into a page-by-page review sheet.
+
+A rendering matrix is approved by looking at pages, not by reading numbers, so
+this script reads ``index.json`` + ``recipes.jsonl`` from a render directory and
+writes
+
+* ``gallery.html`` -- every unit as a row of P0 / P1a / P1b, with the realised
+  degradation parameters and the recipe underneath each image;
+* ``GALLERY.md`` -- the same rows as a Markdown table plus the effect census, for
+  review inside an editor or a terminal;
+* ``summary.json`` -- counts a reviewer can quote (pages, per-condition effect
+  occurrence, font and template usage, validation failures, spilled pages).
+
+Every number in the summary is read from the recipe the renderer wrote, so the
+review sheet cannot disagree with the artefact.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter, defaultdict
+from html import escape
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+CONDITION_LABEL = {
+    "P0": "P0 · born-digital render",
+    "P1a": "P1a · simulated scanner",
+    "P1b": "P1b · simulated camera",
+    "P2": "P2 · physical capture",
+}
+
+
+def load(render_dir: Path) -> tuple[list[dict], list[dict]]:
+    index = json.loads((render_dir / "index.json").read_text(encoding="utf-8"))
+    recipes = [
+        json.loads(line)
+        for line in (render_dir / "recipes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    return index, recipes
+
+
+def _effects(recipe: dict) -> str:
+    parts = []
+    for effect in recipe["augmentation"]["effects"]:
+        name = effect["effect"]
+        if effect.get("applied"):
+            params = ", ".join(
+                f"{k}={v}" for k, v in sorted((effect.get("params") or {}).items())
+            )
+            parts.append(f"{name}({params})" if params else name)
+        else:
+            parts.append(f"~{name}")
+    return " · ".join(parts) if parts else "identity"
+
+
+def summary(index: list[dict], recipes: list[dict]) -> dict:
+    by_condition: dict[str, Counter] = defaultdict(Counter)
+    applied: dict[str, Counter] = defaultdict(Counter)
+    for recipe in recipes:
+        condition = recipe["condition"]
+        by_condition[condition]["images"] += 1
+        by_condition[condition]["effective_dpi"] += int(recipe["geometry"]["dpi"])
+        by_condition[condition]["grayscale"] += recipe["image"]["colour"] == "grayscale"
+        by_condition[condition]["validation_ok"] += bool(recipe["validation"].get("ok"))
+        for effect in recipe["augmentation"]["effects"]:
+            if effect.get("applied"):
+                applied[condition][effect["effect"]] += 1
+    conditions = {}
+    for condition, counter in sorted(by_condition.items()):
+        n = counter["images"] or 1
+        conditions[condition] = {
+            "images": counter["images"],
+            "mean_effective_dpi": round(counter["effective_dpi"] / n, 1),
+            "grayscale": counter["grayscale"],
+            "validation_ok": counter["validation_ok"],
+            "effect_occurrence": dict(sorted(applied[condition].items())),
+        }
+    return {
+        "units": len(index),
+        "images": len(recipes),
+        "conditions": conditions,
+        "domains": dict(sorted(Counter(row["domain"] for row in index).items())),
+        "templates": dict(sorted(Counter(row["template"] for row in index).items())),
+        "page_sizes": dict(sorted(Counter(row["size"] for row in index).items())),
+        "fonts": dict(sorted(Counter(row["family"] for row in index).items())),
+        "colour_modes": dict(sorted(Counter(row["colour"] for row in index).items())),
+        "spilled_units": [row["unit_id"] for row in index if row["spilled_pages"]],
+        "fit_attempts": dict(
+            sorted(Counter(row["fit_attempts"] for row in index).items())
+        ),
+        "figure_slots": sum(row["figure_slots"] for row in index),
+        "figure_source": dict(
+            sorted(
+                Counter(
+                    r["content_link"]["figure_source"]
+                    for r in recipes
+                    if r["condition"] == "P0"
+                ).items()
+            )
+        ),
+    }
+
+
+def gallery_md(
+    render_dir: Path, index: list[dict], recipes: list[dict], summ: dict
+) -> str:
+    rel = render_dir.relative_to(ROOT) if render_dir.is_relative_to(ROOT) else render_dir
+    lines = [
+        "# Gate-4 render gallery",
+        "",
+        f"Rendered from `{rel}`. {summ['units']} documents × "
+        f"{len(summ['conditions'])} conditions = {summ['images']} images.",
+        "",
+        "Review question for each row: **is P1a still readable by a human, and is P1b "
+        "still a page a phone camera could have taken?**",
+        "",
+        "## Census",
+        "",
+        "| condition | images | mean effective dpi | greyscale | validation ok |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for condition, spec in summ["conditions"].items():
+        lines.append(
+            f"| {CONDITION_LABEL.get(condition, condition)} | {spec['images']} | "
+            f"{spec['mean_effective_dpi']} | {spec['grayscale']} | "
+            f"{spec['validation_ok']}/{spec['images']} |"
+        )
+    lines += ["", "| condition | effect | images where applied |", "| --- | --- | ---: |"]
+    for condition, spec in summ["conditions"].items():
+        for effect, count in spec["effect_occurrence"].items():
+            lines.append(f"| {condition} | {effect} | {count}/{spec['images']} |")
+    lines += [
+        "",
+        f"Page sizes: {summ['page_sizes']}",
+        "",
+        f"Fit ladder attempts (1 = first rung): {summ['fit_attempts']} "
+        f"· spilled units: {summ['spilled_units'] or 'none'}",
+        "",
+        f"Fonts used ({len(summ['fonts'])}): " + ", ".join(summ["fonts"]),
+        "",
+        f"Figure slots: {summ['figure_slots']} · figure provenance: {summ['figure_source']}",
+        "",
+        "## Pages",
+        "",
+        "| document | domain | template | size | font | P0 | P1a | P1b |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in index:
+        cells = []
+        for condition in ("P0", "P1a", "P1b"):
+            rel_img = f"pages/{condition}/{row['unit_id']}_p0.png"
+            if (render_dir / rel_img).exists():
+                cells.append(f"[{condition}]({rel_img})")
+            else:
+                cells.append("n/a")
+        lines.append(
+            f"| `{row['unit_id']}` | {row['domain']} | {row['template']} | {row['size']} | "
+            f"{row['family']} | " + " | ".join(cells) + " |"
+        )
+    lines += ["", "## Realised degradation, page by page", ""]
+    for row in index:
+        lines.append(
+            f"**`{row['unit_id']}`** ({row['domain']}, {row['template']}, {row['size']})"
+        )
+        lines.append("")
+        for recipe in row["recipes"]:
+            lines.append(f"- {recipe['condition']}: {_effects(recipe)}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
+    out = [
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
+        "<title>Gate-4 render gallery</title><style>",
+        "body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#fafafa}",
+        "h1{font-size:20px}h2{font-size:15px;margin:20px 0 6px}",
+        ".row{background:#fff;border:1px solid #ddd;border-radius:6px;padding:8px;margin:10px 0}",
+        ".hdr{font-size:13px;color:#333;margin-bottom:6px}",
+        ".imgs{display:flex;gap:8px}",
+        ".cell{flex:1}.cell img{width:100%;border:1px solid #bbb;background:#fff}",
+        ".cap{font-size:11px;color:#555;margin-top:2px}",
+        "details{font-size:11px;color:#444;margin-top:4px}",
+        "code{background:#f0f0f0;padding:0 3px}",
+        "</style></head><body>",
+        f"<h1>Gate-4 render gallery — {summ['units']} documents × "
+        f"{len(summ['conditions'])} conditions = {summ['images']} images</h1>",
+        "<p>Approve or reject the matrix in <code>configs/content/rendering_v1.yaml</code>. "
+        "For each row: is P1a still readable, and is P1b still a page a camera could take?</p>",
+    ]
+    for condition, spec in summ["conditions"].items():
+        out.append(
+            f"<p><b>{escape(CONDITION_LABEL.get(condition, condition))}</b>: "
+            f"{spec['images']} images · mean effective dpi {spec['mean_effective_dpi']} · "
+            f"greyscale {spec['grayscale']} · validation ok "
+            f"{spec['validation_ok']}/{spec['images']}</p>"
+        )
+    for row in index:
+        out.append("<div class='row'>")
+        out.append(
+            f"<div class='hdr'><code>{escape(row['unit_id'])}</code> · {escape(row['domain'])}"
+            f" · {escape(row['template'])} · {escape(row['size'])} · {escape(row['family'])}"
+            f" ({escape(row['font_role'])}) · {row['font_pt']}pt · fit attempts"
+            f" {row['fit_attempts']} · figure slots {row['figure_slots']}</div>"
+        )
+        out.append("<div class='imgs'>")
+        for recipe in row["recipes"]:
+            src = f"pages/{recipe['condition']}/{row['unit_id']}_p0.png"
+            out.append("<div class='cell'>")
+            out.append(f"<img src='{escape(src)}' alt='{escape(row['unit_id'])}'>")
+            out.append(
+                f"<div class='cap'>{escape(recipe['condition'])} · "
+                f"{recipe['geometry']['dpi']} dpi · {recipe['image']['colour']} · "
+                f"{recipe['image']['width']}×{recipe['image']['height']}</div>"
+            )
+            out.append("<details><summary>realised degradation</summary><ul>")
+            for effect in recipe["augmentation"]["effects"]:
+                state = "applied" if effect.get("applied") else "not applied"
+                params = escape(
+                    json.dumps(effect.get("params") or {}, ensure_ascii=False)
+                )
+                out.append(
+                    f"<li><code>{escape(effect['effect'])}</code> — {state} {params}</li>"
+                )
+            out.append("</ul></details>")
+            out.append("</div>")
+        out.append("</div></div>")
+    out.append("</body></html>")
+    return "\n".join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--render", required=True, help="a directory written by render_pages.py"
+    )
+    args = ap.parse_args(argv)
+    render_dir = Path(args.render)
+    if not render_dir.is_absolute():
+        render_dir = ROOT / render_dir
+    index, recipes = load(render_dir)
+    summ = summary(index, recipes)
+    (render_dir / "summary.json").write_text(
+        json.dumps(summ, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    (render_dir / "GALLERY.md").write_text(
+        gallery_md(render_dir, index, recipes, summ), encoding="utf-8"
+    )
+    (render_dir / "gallery.html").write_text(
+        gallery_html(render_dir, index, summ), encoding="utf-8"
+    )
+    print(
+        json.dumps(
+            {k: summ[k] for k in ("units", "images", "spilled_units", "page_sizes")},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    print(f"\nwrote {render_dir}/gallery.html, GALLERY.md, summary.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

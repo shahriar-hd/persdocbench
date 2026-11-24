@@ -30,14 +30,15 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from persdocbench.content.dispatcher import MalformedOutput
 
 #: Block kinds the renderer understands. ``field`` is a label/value pair (forms),
-#: ``table`` a real table, ``figure`` an image placeholder.
+#: ``table`` a real table, ``figure`` an image placeholder, ``dialogue`` a set of
+#: spoken lines (one ``item`` per speech bubble, as a comic page actually reads).
 BLOCK_TYPES = (
     "title",
     "subtitle",
@@ -47,6 +48,7 @@ BLOCK_TYPES = (
     "table",
     "figure",
     "field",
+    "dialogue",
 )
 
 #: Characters that may separate a leaked label from its value.
@@ -195,10 +197,271 @@ def _as_object(obj: Any) -> dict[str, Any]:
     return obj
 
 
+def _block_from_mapping(raw: Mapping[str, Any]) -> Block:
+    """One block from its stored or freshly parsed mapping.
+
+    "text" is accepted as a string *or* as a list of strings: a comic page and a
+    slide-like display page are naturally answered as a short list of lines
+    (``{"type": "dialogue", "text": ["آهای کمک", "سوبرمن تو برگشتی؟"]}``), and
+    refusing that shape would force the model to pad prose into a bubble.
+    """
+    btype = _as_str(raw.get("type")).lower() or "paragraph"
+    raw_text = raw.get("text")
+    if isinstance(raw_text, list):
+        text = ""
+        items = _as_str_list(raw_text) or _as_str_list(raw.get("items"))
+    else:
+        text = _as_str(raw_text)
+        items = _as_str_list(raw.get("items"))
+    # A dialogue block with no items would render as an empty bubble set; if the
+    # model put its lines in "text" as a plain string, keep the one line.
+    if btype == "dialogue" and not items and text:
+        items, text = [text], ""
+    return Block(
+        type=btype,
+        text=text,
+        role=_as_str(raw.get("role")),
+        items=items,
+        header=_as_str_list(raw.get("header")),
+        rows=_as_rows(raw.get("rows")),
+        caption=_as_str(raw.get("caption")),
+        label=_as_str(raw.get("label")),
+        value=_as_str(raw.get("value")),
+    )
+
+
+#: Our own image scaffolding, never document content: D40 keeps the caption in the
+#: content and the renderer turns it into a real image. A model that copies the marker
+#: back into a paragraph must not end up with the marker as visible page text (D54).
+_FIG_MARKER_RE = re.compile(r"\[FIG:\s*([^\]]*)\]")
+#: "کپشن: ..." / "شرح تصویر: ..." glued to the sentence that follows the marker.
+_CAPTION_LABEL_RE = re.compile(r"^[\s.،؛:]*\s*(?:کپشن|شرح تصویر|زیرنویس)\s*[:：]\s*")
+_SENT_END_RE = re.compile(r"[.!؟?]")
+
+
+def _has_content(b: Block) -> bool:
+    """True when a block carries something a reader could see."""
+    return bool(
+        b.text.strip()
+        or b.caption.strip()
+        or b.value.strip()
+        or b.label.strip()
+        or any(i.strip() for i in b.items)
+        or any(h.strip() for h in b.header)
+        or any(any(c.strip() for c in row) for row in b.rows)
+    )
+
+
+def block_has_content(block: Block | Mapping[str, Any]) -> bool:
+    """True when a *stored* block (dict or object) carries something visible.
+
+    The stored corpus is JSONL, so this is the dict-level twin of
+    :func:`_has_content`; it exists because a record written before the predicate
+    was applied can still hold a heading with a role and no text.
+    """
+    b = block if isinstance(block, Block) else _block_from_mapping(block)
+    return _has_content(b)
+
+
+def page_words(record_or_blocks: Mapping[str, Any] | Sequence[Any]) -> int:
+    """Words a reader can see on the page, counted from the stored blocks.
+
+    The record's ``words`` field is **not** the page word count: it is measured on the
+    model's raw answer, before the D46 label stripper, the figure and table extractors and
+    the D57 empty-block removal have run. Measured on corpus4, the stored ``words`` of
+    ``medical_record_0311`` is 354 while its blocks carry 288 words of prose and 324 words
+    across every visible field — so that field can neither confirm nor refute that a page
+    renders its content, and a check built on it invents shortfalls. Re-checked after the
+    template fixes below: 48 of 48 rendered pages now reproduce :func:`page_words` exactly.
+
+    This counts exactly the fields :func:`block_has_content` treats as content (text,
+    caption, value, label, items, header, rows): the number a rendered page must reproduce
+    word for word.
+    """
+    raw_blocks = (
+        record_or_blocks.get("blocks") if isinstance(record_or_blocks, Mapping) else None
+    )
+    source: Iterable[Any] = raw_blocks if raw_blocks is not None else record_or_blocks
+    total = 0
+    for block in source:
+        if isinstance(block, Block):
+            b = block
+        elif isinstance(block, Mapping):
+            b = _block_from_mapping(block)
+        else:
+            continue  # a bare string is not a block; never guess
+        text = b.text
+        if b.type in {"list", "dialogue"} and b.items:
+            # A list or a dialogue with items renders its own lead sentence *and* its items;
+            # the text is not a fallback for the items in that case.
+            pieces = [text, *b.items]
+        elif b.type in {"list", "dialogue"}:
+            pieces = [text]
+        else:
+            pieces = [text, b.caption, b.value, b.label, *b.items, *b.header]
+            pieces.extend(cell for row in b.rows for cell in row)
+            pieces.extend(
+                _field_pairs(block)
+            )  # legacy {fields: ...} transport, if present
+        total += len(" ".join(p for p in pieces if p).split())
+    return total
+
+
+def _field_pairs(block: Any) -> list[str]:
+    """Label/value strings from a legacy ``fields`` mapping or list of pairs."""
+    if not isinstance(block, Mapping):
+        return []
+    raw = block.get("fields")
+    out: list[str] = []
+    if isinstance(raw, Mapping):
+        for key, val in raw.items():
+            out.extend([str(key), str(val)])
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, Mapping):
+                out.extend([str(item.get("label", "")), str(item.get("value", ""))])
+    return out
+
+
+def drop_empty_blocks(record: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    """Remove blocks a reader could not see; return a new record and the count.
+
+    Measured on ``merged-corpus3``: 5,364 heading blocks across 3,485 of 5,399 records
+    carried only a ``role`` and no text — the model answered with an element label, the
+    D46 stripper removed the echo, and the empty element survived. An empty heading is
+    not a layout choice; it is nothing, and on the page it manifests as a vertical gap
+    where a section title should be. Only blocks with *nothing* (no text, caption, value,
+    label, items, header or row) are dropped: a field with only a value, or a list with
+    items, is content and is kept.
+
+    Nothing else in the record is touched: ``words``, hashes and flags are unchanged, so
+    the removal cannot move a word count or a gate verdict.
+    """
+    blocks = list(record.get("blocks") or [])
+    kept = [b for b in blocks if block_has_content(b)]
+    dropped = len(blocks) - len(kept)
+    if not dropped:
+        return dict(record), 0
+    out = dict(record)
+    out["blocks"] = kept
+    return out, dropped
+
+
+def _extract_figures(text: str) -> list[tuple[str, str]]:
+    """Split text into ordered ("text"|"figure", value) parts around our markers.
+
+    The caption is the marker's own text, joined with a following "کپشن: ..."
+    sentence when the model wrote one (measured: it usually did, as prose).
+    """
+    parts: list[tuple[str, str]] = []
+    pos = 0
+    for m in _FIG_MARKER_RE.finditer(text):
+        before = text[pos : m.start()].strip().strip("،؛,")
+        if before:
+            parts.append(("text", before))
+        caption = m.group(1).strip()
+        pos = m.end()
+        label = _CAPTION_LABEL_RE.match(text[pos:])
+        if label:
+            after = text[pos + label.end() :]
+            end = _SENT_END_RE.search(after)
+            tail = (after[: end.end()] if end else after).strip()
+            pos += label.end() + (end.end() if end else len(after))
+            if tail:
+                caption = f"{caption} {tail}".strip() if caption else tail
+        if caption:
+            parts.append(("figure", caption))
+    tail_text = text[pos:].strip()
+    if tail_text:
+        parts.append(("text", tail_text))
+    return parts
+
+
+def promote_figures(blocks: Sequence[Block]) -> list[Block]:
+    """Replace `[FIG: caption]` scaffolding with real ``figure`` blocks (D54).
+
+    The marker is *our* prompt scaffolding, so leaving it inside a paragraph means the
+    page shows "[FIG: ...]" as text and the renderer places no image at all. Order is
+    preserved: a figure follows the text it was attached to.
+    """
+    out: list[Block] = []
+    for b in blocks:
+        if b.type == "figure":
+            out.append(b)
+            continue
+        figs: list[Block] = []
+        trailing: list[Block] = []
+        if b.text and _FIG_MARKER_RE.search(b.text):
+            first = True
+            for kind, val in _extract_figures(b.text):
+                if kind == "figure":
+                    figs.append(Block(type="figure", caption=val, role="figure"))
+                elif first:
+                    b.text, first = val, False
+                else:
+                    trailing.append(Block(type="paragraph", text=val, role=b.role))
+            if first:
+                b.text = ""
+        if b.items and any(_FIG_MARKER_RE.search(i) for i in b.items):
+            keep: list[str] = []
+            for item in b.items:
+                if _FIG_MARKER_RE.search(item):
+                    for kind, val in _extract_figures(item):
+                        if kind == "figure":
+                            figs.append(Block(type="figure", caption=val, role="figure"))
+                        elif val:
+                            keep.append(val)
+                else:
+                    keep.append(item)
+            b.items = keep
+        if _has_content(b):
+            out.append(b)
+        out.extend(figs)
+        out.extend(trailing)
+    return out
+
+
+# A heading is a section *title*. A title that needs twelve words is a sentence, and a
+# sentence typed as a heading is a wrong GT label, not a layout choice: measured on the
+# merged corpus, 26 % of heading blocks (3,384 of 13,213) were longer than this, almost all
+# of them the body of an academic-paper section.
+HEADING_MAX_WORDS = 12
+
+
+def _is_long(block: Block) -> bool:
+    return len(block.text.split()) > HEADING_MAX_WORDS
+
+
+def demote_long_headings(blocks: Sequence[Block | Mapping[str, Any]]) -> list[Block]:
+    """Re-type a heading whose text is a paragraph as a paragraph. Roles are kept.
+
+    Deterministic and flagged by the caller (``heading_demoted``); nothing is dropped and
+    no text is edited — only the label the model got wrong. A page keeps its section roles,
+    which is what the renderer and the layout ontology read.
+    """
+    out: list[Block] = []
+    for item in blocks:
+        block = item if isinstance(item, Block) else _block_from_mapping(item)
+        if block.type == "heading" and _is_long(block):
+            # replace(): only the type changes — text, role and every other field is the
+            # model's output and is carried across untouched.
+            block = replace(block, type="paragraph")
+        out.append(block)
+    return out
+
+
 def parse_blocks(payload: dict[str, Any]) -> list[Block]:
     """Convert a decoded payload into blocks, keeping only known block types."""
     raw_blocks = payload.get("blocks")
     if not isinstance(raw_blocks, list):
+        # Compact shapes, accepted because they are what a page of speech bubbles
+        # or a one-line slide actually looks like: {"text": [lines]} and
+        # {"text": "one paragraph"}. Anything else is still malformed.
+        text = payload.get("text")
+        if isinstance(text, list) and _as_str_list(text):
+            return [_block_from_mapping({"type": "dialogue", "text": text})]
+        if isinstance(text, str) and text.strip():
+            return [Block(type="paragraph", text=text.strip())]
         raise MalformedOutput("payload has no 'blocks' array")
     blocks: list[Block] = []
     for raw in raw_blocks:
@@ -207,32 +470,20 @@ def parse_blocks(payload: dict[str, Any]) -> list[Block]:
         btype = _as_str(raw.get("type")).lower()
         if btype not in BLOCK_TYPES:
             # Tolerate "paragraph " / "Table" / unknown kinds rather than lose text.
+            unknown = _block_from_mapping(raw)
             text_only = " ".join(
-                s
-                for s in (_as_str(raw.get(k)) for k in ("text", "caption", "value"))
-                if s
-            )
+                s for s in (unknown.text, unknown.caption, unknown.value) if s
+            ) or " ".join(unknown.items)
             if text_only:
                 blocks.append(
                     Block(type="paragraph", text=text_only, role=_as_str(raw.get("role")))
                 )
             continue
-        blocks.append(
-            Block(
-                type=btype,
-                text=_as_str(raw.get("text")),
-                role=_as_str(raw.get("role")),
-                items=_as_str_list(raw.get("items")),
-                header=_as_str_list(raw.get("header")),
-                rows=_as_rows(raw.get("rows")),
-                caption=_as_str(raw.get("caption")),
-                label=_as_str(raw.get("label")),
-                value=_as_str(raw.get("value")),
-            )
-        )
-    if not blocks:
+        blocks.append(_block_from_mapping(raw))
+    usable = [b for b in blocks if _has_content(b)]
+    if not usable:
         raise MalformedOutput("no usable blocks")
-    return blocks
+    return usable
 
 
 def as_blocks(raw: Sequence[Block | dict[str, Any]]) -> list[Block]:
@@ -248,19 +499,7 @@ def as_blocks(raw: Sequence[Block | dict[str, Any]]) -> list[Block]:
         if isinstance(item, Block):
             out.append(item)
         elif isinstance(item, Mapping):
-            out.append(
-                Block(
-                    type=_as_str(item.get("type")).lower() or "paragraph",
-                    text=_as_str(item.get("text")),
-                    role=_as_str(item.get("role")),
-                    items=_as_str_list(item.get("items")),
-                    header=_as_str_list(item.get("header")),
-                    rows=_as_rows(item.get("rows")),
-                    caption=_as_str(item.get("caption")),
-                    label=_as_str(item.get("label")),
-                    value=_as_str(item.get("value")),
-                )
-            )
+            out.append(_block_from_mapping(item))
     return out
 
 
@@ -327,6 +566,11 @@ def flatten_prose(blocks: Sequence[Block | dict[str, Any]]) -> str:
             parts.append(b.text)
         elif b.type == "list":
             parts.extend(b.items)
+        elif b.type == "dialogue" and b.items:
+            # Spoken lines are the page's readable content; they are measured with
+            # the same word/sentence counters as prose, which is what makes a
+            # per-domain length band meaningful for a comic page.
+            parts.extend(b.items)
     return "\n\n".join(parts).strip()
 
 
@@ -341,6 +585,8 @@ def flatten_text(blocks: Sequence[Block | dict[str, Any]]) -> str:
             parts.append(b.text)
         elif b.type == "list" and b.items:
             parts.append("\n".join(f"- {i}" for i in b.items))
+        elif b.type == "dialogue" and b.items:
+            parts.append("\n".join(b.items))
         elif b.type == "table":
             rows = []
             if b.header:
@@ -369,6 +615,9 @@ def flatten_markdown(blocks: Sequence[Block | dict[str, Any]]) -> str:
             out.append(b.text)
         elif b.type == "list" and b.items:
             out.append("\n".join(f"- {i}" for i in b.items))
+        elif b.type == "dialogue" and b.items:
+            # One line per bubble, no bullet marker: a comic page is not a list.
+            out.append("\n".join(b.items))
         elif b.type == "table":
             if b.caption:
                 out.append(b.caption)
@@ -442,6 +691,13 @@ def decode(raw: str, labels: dict[str, str] | None = None) -> tuple[dict[str, An
                 stripped.append(unmarked[:60])
             new_items.append(cleaned)
         b.items = new_items
+    # After the label/markup pass, so a caption that began with our own label is already
+    # cleaned: an inline marker becomes a figure block instead of visible page text.
+    blocks = promote_figures(blocks)
+    demoted = [
+        str(b.role or "heading") for b in blocks if b.type == "heading" and _is_long(b)
+    ]
+    blocks = demote_long_headings(blocks)
     title = strip_markup(_as_str(payload.get("title")))
     subtitle = strip_markup(_as_str(payload.get("subtitle")))
     if title and title != _as_str(payload.get("title")):
@@ -463,5 +719,6 @@ def decode(raw: str, labels: dict[str, str] | None = None) -> tuple[dict[str, An
         "markup_fields_stripped": markup,
         "json_repaired": repaired,
         "label_prefix_suspect": sorted(set(suspects)),
+        "heading_demoted": sorted(set(demoted)),
     }
     return record, flatten_text(blocks)

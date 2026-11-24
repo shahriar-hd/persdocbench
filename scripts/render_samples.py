@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from persdocbench.content.markdown import (  # noqa: E402
     is_separator_row,
 )
+from persdocbench.content.runs import run_records  # noqa: E402
 
 try:
     import fitz  # PyMuPDF
@@ -167,6 +168,16 @@ def blocks_to_html(blocks: list[dict], unit_id: str, fig_dir: Path) -> tuple[str
                 f'<div class="figcaption">{escape(caption)}</div></div>'
             )
             figs += 1
+        elif btype == "dialogue":
+            items = [escape(str(i)) for i in (blk.get("items") or []) if str(i).strip()]
+            if items:
+                # One speech bubble per line (D54). Gate-4 styling places these on the
+                # panel art; the class carries the bubble group, never the label text.
+                out.append(
+                    f'<div class="bubbles{cls}">'
+                    + "".join(f'<p class="bubble">{i}</p>' for i in items)
+                    + "</div>"
+                )
         elif btype == "field":
             label = escape(str(blk.get("label", "")))
             value = escape(str(blk.get("value", "")))
@@ -552,32 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     run_dir = Path(args.run).resolve()
-    flagged = run_dir / "shards" / "accepted-with-flags.jsonl"
-    if flagged.is_file():
-        recs = [
-            json.loads(line)
-            for line in flagged.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    else:
-        recs = []
-        for shard in sorted((run_dir / "shards").glob("shard-*.jsonl")):
-            recs += [
-                json.loads(line)
-                for line in shard.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-    if not recs:  # worker subdirs: <run>/w<k>/shards/*.jsonl
-        for shard in sorted(run_dir.glob("w*/shards/*.jsonl")):
-            if shard.name == "accepted-with-flags.jsonl":
-                continue
-            recs += [
-                json.loads(line)
-                for line in shard.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-    if not recs:
-        raise SystemExit(f"no accepted records in {run_dir}/shards")
+    recs = list(run_records(run_dir).values())
 
     _FONT_CACHE["family"] = args.font
     if args.image_slots_only:

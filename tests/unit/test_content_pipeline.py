@@ -541,3 +541,35 @@ def test_model_entitlement_403_does_not_retire_a_working_key(tmp_path) -> None:
     stats = run(d.run(reqs))
     assert stats.failed == 4
     assert all(not k.disabled for k in pool.keys), "a bad model id must not kill keys"
+
+
+# --- D54: the hard floor and the echo phrase are domain-aware -----------------
+def test_too_short_honours_a_lowered_per_request_floor() -> None:
+    """A comic page of eight short bubbles is a page, not a truncated document."""
+    page = (
+        "بله سارا، حتماً.\nنگران نباش نیما، همه چیز درست می‌شود.\n"
+        "تقتق، شروع کنیم؟\nباشه، با اعتماد کامل.\nووووش! چقدر سریع بود.\n"
+        "عجب لحظه‌ای بود، نه؟\n"
+    )
+    assert "too_short" in evaluate(page).reasons
+    assert "too_short" not in evaluate(page, min_words=20).reasons
+
+
+def test_the_default_floor_is_unchanged_for_prose() -> None:
+    """Lowering the floor must be opt-in per request, never a global loosening."""
+    short = "این یک متن کوتاه است که کمتر از چهل واژه دارد ولی جمله‌هایش کامل‌اند."
+    assert evaluate(short, min_words=40).verdict == "reject"
+    assert evaluate(short, min_words=10).verdict == "accept"
+
+
+def test_a_bare_hatman_is_dialogue_not_an_assistant_echo() -> None:
+    """`حتماً` in the first forty words of a comic page is an ordinary reply."""
+    dialogue = "بله سارا، حتماً.\nاین سرنوشت‌سازه.\nنگران نباش نیما.\nووووش!"
+    assert find_echo(dialogue) == []
+
+
+def test_the_hatman_echo_phrase_is_still_caught() -> None:
+    """The defect is the phrase that announces the task, not the adverb."""
+    assert find_echo("حتماً، این متن را می‌نویسم:")
+    assert find_echo("حتما در ادامه متن را می‌آورم")
+    assert find_echo("بله، این متن را طبق تصویر می‌نویسم")

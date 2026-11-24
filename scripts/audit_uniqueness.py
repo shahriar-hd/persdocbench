@@ -32,6 +32,7 @@ from persdocbench.content.dedup import (  # noqa: E402
     as_markdown,
     audit,
 )
+from persdocbench.content.runs import shard_paths  # noqa: E402
 
 
 def load_records(run: Path, *, include_flagged: bool = False) -> list[dict[str, object]]:
@@ -40,12 +41,10 @@ def load_records(run: Path, *, include_flagged: bool = False) -> list[dict[str, 
     ``accepted-with-flags.jsonl`` is a *copy* of the same units with soft flags added,
     so it is skipped by default; loading both would double every count.
     """
-    paths = sorted(run.glob("w*/shards/shard-*.jsonl")) or sorted(
-        run.glob("shards/shard-*.jsonl")
-    )
     if include_flagged:
-        paths += sorted(run.glob("w*/shards/accepted-with-flags.jsonl"))
-        paths += sorted(run.glob("shards/accepted-with-flags.jsonl"))
+        paths = shard_paths(run)
+    else:
+        paths = [p for p in shard_paths(run) if p.name != "accepted-with-flags.jsonl"]
     seen: set[str] = set()
     out: list[dict[str, object]] = []
     for path in paths:

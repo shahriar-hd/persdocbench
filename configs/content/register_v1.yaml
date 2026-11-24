@@ -378,7 +378,10 @@ domains:
     numeric_policy: moderate
     image_share: 0.60             # magazines are image-heavy by nature (D37)
   poster:                       # user feedback 2026-11-19 (D43): poster is a distinct type
-    register_mix: {public_facing_formal: 0.70, pedagogical_expert: 0.30}
+    # D54: a poster is promotional display copy. The pedagogical_expert tier that used to
+    # carry 30% of posters produced a financial report with a poster layout; the register
+    # is now the public-facing tier only and the voice comes from prompts_v1.domain_spec.
+    register_mix: {public_facing_formal: 1.0}
     required_elements: [headline, subheadline, body_copy, call_to_action, event_details, fine_print]
     numeric_policy: light
     image_share: 0.70             # posters are image-dominant
@@ -390,7 +393,10 @@ domains:
     image_share: 0.30
     tables_expected: 0
   manga:                        # user feedback 2026-11-19 (D43): text-in-image comic pages
-    register_mix: {public_facing_formal: 0.50, pedagogical_expert: 0.50}
+    # D54: a comic page is spoken dialogue. The pedagogical_expert tier (50% of manga)
+    # wrapped clinical prose into "speech bubbles"; the register is now the public-facing
+    # tier only and the dialogue contract lives in prompts_v1.domain_spec.
+    register_mix: {public_facing_formal: 1.0}
     required_elements: [page_title, panel_sequence, dialogue_bubbles, narration_boxes, sound_effects]
     numeric_policy: light
     image_share: 1.0             # every manga page is text-in-image

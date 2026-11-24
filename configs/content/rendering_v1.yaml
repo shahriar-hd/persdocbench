@@ -1,0 +1,210 @@
+# Gate-4 rendering and augmentation matrix — PersDocBench v1.
+#
+# Skill 04 (document-rendering-augmentation) requires an explicit approval
+# checkpoint before pages are rendered at scale:
+#   page sizes · fonts and licences · column counts and layout templates ·
+#   image/table/chart proportions · colour vs grayscale · output formats ·
+#   simulated scan and camera effects · augmentation probabilities and severity
+#   ranges · whether physical print-and-capture is planned.
+#
+# Everything under `fixed:` is already decided and traceable to the benchmark
+# spec or a numbered decision; everything under `proposed:` is this document's
+# proposal and is NOT in force until approved. `scripts/validate_rendering_config.py`
+# checks that this file and the code agree; tests/unit/test_render_augment.py
+# checks that this file and benchmark_v1.yaml agree.
+schema_version: 1
+status: approved
+approved: true
+approved_on: 2026-11-21
+approval_note: >
+  Approved 2026-11-21 on the strength of artifacts/render/gallery4 (48 units /
+  144 images, 0 spilled, 0 validation failures) and the reproduced defect list in
+  docs/reports/2026-11-21_gate4_rendering_matrix.md §4. The five
+  `unapproved_effects` stay out of every profile by the decision recorded under
+  `effect_admission` (D60). This file is the Gate-4 matrix of record; a change to
+  any number here needs a new dated approval, and the previous approval is kept in
+  git history rather than overwritten.
+decision_refs: [D30, D37, D38, D39, D40, D43, D45, D53, D54, D55, D56, D57, D58, D59, D60, D61]
+
+fixed:
+  # From configs/benchmark/benchmark_v1.yaml and the Gate-2 decisions.
+  page_sizes:            # shares, exact fractions of the rendered split (D2 method)
+    A4_portrait: 0.78
+    A4_landscape: 0.09
+    A3_portrait: 0.05
+    A5_portrait: 0.08
+  dpi_render: 200
+  colorspace: rgb        # RGB PNG; the greyscale share is a proposal below
+  margins_cm: {min: 1.2, max: 2.2}
+  font_pt: {min: 8.5, max: 12.0}
+  one_page_per_document: true          # D45
+  fit_ladder: [[11.0, 1.8], [10.5, 1.6], [10.0, 1.5], [9.5, 1.4], [9.0, 1.3], [8.5, 1.2]]
+  fonts_inventory: configs/content/fonts_v1.yaml
+  families_min: 30
+  weights_per_family_min: 4
+  nastaliq_page_share_cap: 0.08
+  redistribute_font_files: false
+  conditions: [P0, P1a, P1b]           # P2 is physical capture, not rendering
+  capture_map:                         # condition -> acquisition method
+    P0: born_digital_render
+    P1a: simulated_scanner
+    P1b: simulated_camera
+    P2: phone_camera
+
+proposed:
+  output_formats:
+    image: png           # image of record; lossless, DPI metadata written
+    document: pdf        # layout artefact; its text layer is NOT ground truth (D53)
+    source: html         # the constructed page, for debugging and re-render
+    recipe: json         # one recipe per image (provenance + checksums)
+  colours:
+    rgb_share: 0.75
+    grayscale_share: 0.25   # library and archive scans are frequently greyscale
+  proportions:
+    figure_area_share: {min: 0.08, max: 0.34}   # of the page, when a page has a figure
+    table_row_range: {min: 2, max: 14}
+    # image/table presence per domain is NOT repeated here: register_v1.yaml owns
+    # `image_share` and `tables_expected`, and the validator asserts they agree.
+  templates:            # one layout template per domain (D43/D54)
+    academic_paper: paper_two_column
+    administrative_letter: letter
+    banking_insurance: plain_doc
+    book_literary: book_page
+    court_judgment: court_ruling
+    educational: worksheet
+    financial_invoice: invoice_table
+    form_government: form_fields
+    legal_contract: contract_clauses
+    magazine_article: magazine_feature
+    manga: manga_panels
+    medical_record: medical_form
+    news_web: news_columns
+    poster: poster_display
+    technical_manual: manual_steps
+    website: web_page
+  display_domains: [magazine_article, manga, poster]
+  literary_domain: book_literary
+  display_share: 0.45
+  typography_roles:     # which family pool each role draws from (fonts_v1.yaml)
+    body: text_naskh
+    heading: text_naskh
+    display: display_titr
+    literary: nastaliq
+    code: monospace
+    handwriting_slot: handwriting_like
+  real_images:          # D40: in-page images are real, not drawn
+    source: wikimedia_commons
+    licence_recorded_per_image: true
+    fallback: coco
+    never: [generated_logos_of_real_organisations, real_person_portraits]
+  figures:
+    # Page furniture for image-bearing pages. `generated_illustration` is stated
+    # explicitly: these bitmaps are illustrations, never measurements and never
+    # evidence, and every recipe records which of the two a figure is.
+    source: generated_illustration
+    real_sourcing:
+      source: wikimedia_commons
+      licence_recorded_per_image: true
+      pending: [fetch_and_attribute_manifest, aspect_ratio_policy]
+    kind_by_domain:
+      academic_paper: bar_chart
+      administrative_letter: photo
+      banking_insurance: line_chart
+      book_literary: photo
+      court_judgment: photo
+      educational: diagram
+      financial_invoice: barcode
+      form_government: photo
+      legal_contract: photo
+      magazine_article: photo
+      manga: photo
+      medical_record: line_chart
+      news_web: photo
+      poster: diagram
+      technical_manual: diagram
+      website: photo
+    text_inside_images: latin_and_numerals_only  # no shaping-dependent Persian in a bitmap
+  profiles:
+    P0:
+      benchmark_construction: []
+      effects: []
+    P1a:
+      benchmark_construction:
+        [aging, ink_bleed, show_through, uneven_illumination, jpeg_q40_75, mild_blur]
+      effects:
+        - {name: aging, benchmark_token: aging, probability: 1.0,
+           params: {strength: [0.02, 0.10], stain_count: [0, 2],
+                    stain_radius: [0.02, 0.06], stain_darkness: [0.05, 0.16]}}
+        - {name: ink_bleed, benchmark_token: ink_bleed, probability: 1.0,
+           params: {radius: [0.5, 1.4], amount: [0.10, 0.30]}}
+        - {name: show_through, benchmark_token: show_through, probability: 0.6,
+           params: {alpha: [0.03, 0.10], blur_px: [1.5, 3.5], shift_px: [2, 9]}}
+        - {name: uneven_illumination, benchmark_token: uneven_illumination,
+           probability: 0.8, params: {strength: [0.06, 0.22], sigma: [0.30, 0.60]}}
+        - {name: jpeg, benchmark_token: jpeg_q40_75, probability: 1.0,
+           params: {quality: [40, 75]}}
+        - {name: mild_blur, benchmark_token: mild_blur, probability: 0.7,
+           params: {radius: [0.4, 0.9]}}
+    P1b:
+      benchmark_construction:
+        [perspective_warp, page_curl, rotation_pm2deg, shadow_gradient, moire,
+         downscale_120_200dpi]
+      effects:
+        - {name: perspective_warp, benchmark_token: perspective_warp, probability: 0.9,
+           params: {amount: [0.004, 0.020]}}
+        - {name: page_curl, benchmark_token: page_curl, probability: 0.6,
+           params: {amplitude_px: [2.0, 10.0], shade: [0.03, 0.14]}}
+        - {name: rotation, benchmark_token: rotation_pm2deg, probability: 1.0,
+           params: {degrees: [-2.0, 2.0]}}
+        - {name: shadow_gradient, benchmark_token: shadow_gradient, probability: 0.8,
+           params: {strength: [0.10, 0.34], extent: [0.15, 0.50],
+                    side: [bottom, left, right, top]}}
+        - {name: moire, benchmark_token: moire, probability: 0.5,
+           params: {amplitude: [0.02, 0.08], period_px: [3, 12]}}
+        - {name: downscale, benchmark_token: downscale_120_200dpi, probability: 1.0,
+           params: {target_dpi: [120, 200]}}
+  unapproved_effects:
+    # Implemented and tested, in no profile. Each needs an explicit yes/no:
+    salt_pepper: "dead/hot pixels after a cheap scan; ~0.05-0.4% of pixels"
+    gaussian_noise: "sensor noise; sigma 0.01-0.05 of full scale"
+    fold: "a crease with a shaded edge; shade 0.05-0.18, 1-3 px wide"
+    occlusion: "a stamp or finger over the text; 0.5-3% of the page area, 1-2 patches"
+    crop_border: "a flatbed crop clipping 0.2-1.5% per side"
+  physical_capture:
+    planned: true          # P2, 300 pages, already approved in the benchmark spec
+    printer: tbd           # must be a plain laser/inkjet; no device profile asserted
+    pending: [printer_model, paper_stock, capture_devices, lighting_setup]
+
+# D60: implemented is not admitted. An effect reaches a profile only when the matrix
+# says so, and the decision is recorded here either way. Default is `not_selected`:
+# a benchmark that adds an axis nobody asked for costs evaluation time on every model
+# and can damage ground truth (a crease or a stamp over a glyph is a mis-OCR waiting to
+# be scored as a model error).
+  effect_admission:
+    policy: >
+      An effect is admitted only if it realises an axis that no already-admitted effect
+      realises, and only if it cannot destroy the ground truth it is meant to test. Each
+      entry names its decision, the reason, and the profile it would join.
+    salt_pepper:   {decision: not_selected, axis: sensor_dead_pixels, would_join: P1a,
+                    reason: "correlated with jpeg_q40_75 and uneven_illumination in P1a; adds no new axis, and impulse noise on a letter form is what an OCR model is scored for anyway"}
+    gaussian_noise: {decision: not_selected, axis: sensor_noise, would_join: P1a,
+                    reason: "same reason: P1a already carries the photometric-sensor axis; the realistic joint effect is what jpeg+blur+illumination already produce"}
+    fold:          {decision: not_selected, axis: paper_crease, would_join: P1b,
+                    reason: "a shaded crease can bisect a glyph; P1b already carries the geometric axis, and a page whose text is obscured by a fold is a capture defect, not a benchmark axis"}
+    occlusion:     {decision: not_selected, axis: stamp_or_finger, would_join: P1b,
+                    reason: "destroys ground truth by construction (0.5-3% of the page area); if obstruction is a research question it belongs in P2, where a real hand and a real stamp are the instrument"}
+    crop_border:   {decision: not_selected, axis: capture_crop, would_join: P1b,
+                    reason: "a crop that removes text turns a complete page into an incomplete one; the P2 capture track measures real framing error, which is the honest instrument for this axis"}
+    revisit_if: >
+      A model is later shown to be insensitive to the P1a/P1b axes above; then adding
+      these is a documented one-line change per effect (profile list + probability) plus
+      a re-run of the severity census and the 48-unit gallery.
+
+gallery:
+  pages_per_domain: 3
+  conditions: [P0, P1a, P1b]
+  seed: 7
+  purpose: >
+    The sample the user approves before the 4,500-page render. It is deliberately
+    small enough to read page by page and wide enough to show every template,
+    both degradation families and both colour modes.

@@ -30,23 +30,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from persdocbench.content.runs import run_records  # noqa: E402
+
 PYTHON = sys.executable
 
 
 def load_accepted(run: Path) -> list[dict]:
-    """Accepted records from every worker, keyed by unit id (first writer wins)."""
-    seen: dict[str, dict] = {}
-    for path in sorted(run.glob("w*/shards/accepted-with-flags.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                seen.setdefault(rec["unit_id"], rec)
-    for path in sorted(run.glob("w*/shards/shard-*.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                seen.setdefault(rec["unit_id"], rec)
-    return sorted(seen.values(), key=lambda r: (r["domain"], r["unit_id"]))
+    """Accepted records of a run, sorted by (domain, unit id).
+
+    Delegates to the one shared reader (``persdocbench.content.runs``): a service run and
+    a merged run have different layouts, and a reader that assumed one of them reported an
+    empty corpus for the other.
+    """
+    records = run_records(run).values()
+    return sorted(records, key=lambda r: (r["domain"], r["unit_id"]))
 
 
 def sample(records: list[dict], per_domain: int, seed: int) -> list[dict]:
