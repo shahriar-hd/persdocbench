@@ -32,6 +32,8 @@ from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -563,7 +565,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     run_dir = Path(args.run).resolve()
-    recs = list(run_records(run_dir).values())
+    register = yaml.safe_load(
+        (ROOT / "configs/content/register_v1.yaml").read_text(encoding="utf-8")
+    )
+    manual = {
+        name for name, spec in register["domains"].items() if spec.get("manual_source")
+    }
+    recs = [
+        record
+        for record in run_records(run_dir).values()
+        if record.get("domain") not in manual
+    ]
 
     _FONT_CACHE["family"] = args.font
     if args.image_slots_only:

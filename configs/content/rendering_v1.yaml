@@ -38,7 +38,10 @@ fixed:
   margins_cm: {min: 1.2, max: 2.2}
   font_pt: {min: 8.5, max: 12.0}
   one_page_per_document: true          # D45
-  fit_ladder: [[11.0, 1.8], [10.5, 1.6], [10.0, 1.5], [9.5, 1.4], [9.0, 1.3], [8.5, 1.2]]
+  fit_ladder: [[11.0, 1.8, 1.00], [10.5, 1.6, 1.00], [10.0, 1.5, 1.00],
+               [9.5, 1.4, 0.95], [9.0, 1.3, 0.90], [8.5, 1.2, 0.85]]
+  # (font_pt, margin_cm, figure_scale); the third value lets the ladder shrink a figure
+  # before it gives up and spills, and must equal persdocbench.render.fit.FIT_LADDER.
   fonts_inventory: configs/content/fonts_v1.yaml
   families_min: 30
   weights_per_family_min: 4
@@ -62,7 +65,39 @@ proposed:
     grayscale_share: 0.25   # library and archive scans are frequently greyscale
   proportions:
     figure_area_share: {min: 0.08, max: 0.34}   # of the page, when a page has a figure
+    inline_figure_width_pct: 40                 # of the containing text column
     table_row_range: {min: 2, max: 14}
+  variation:
+    # Per-page typographic variation (render/style.py). Two reasons it is an axis rather
+    # than a nicety: a corpus whose pages are typographically identical teaches a model the
+    # renderer instead of the script, and the (template, variant) cell is what Gate 5 can
+    # allocate splits on, because it is the only axis that varies *within* a domain.
+    layout_variants: 4
+    two_column_share: 0.35      # prose domains only; a form stays one column
+    italic_share: 0.05
+    border_share: 0.22          # of pages carry a drawn rule or frame
+    figure_scale_min: 0.80
+    figure_scale_max: 1.15
+    inks: ["#111111", "#1a1a1a", "#12243a", "#2b2018", "#1c2e1c"]
+  signatures:
+    # A signature is page furniture, not content: it is added by the renderer on domains
+    # that are signed in reality, and it is never part of the ground-truth text (the
+    # layout tree carries no box for it).
+    domains: [court_judgment, legal_contract, administrative_letter, banking_insurance]
+    share: 0.35
+    width_frac: [0.16, 0.28]
+    ghost: 0.55                 # ink density of a pen relative to a printed glyph
+  assets:
+    # Local asset pools and the rule that governs each one (render/assets.py).
+    roots:
+      texture: old/zilber_ocr/data/texture
+      signature: old/zilber_ocr/data/UTSig
+      logos: old/zilber_ocr/data/thesvg
+    logos_used: false           # a real brand mark on a synthetic letter asserts an
+                                # endorsement that does not exist (see real_images.never)
+    logos_licences_admitted: [CC0-1.0, MIT, Apache-2.0]
+    texture_max_dark_share: 0.02
+    usage: {texture: coarse_illumination_field, signature: genuine_only}
     # image/table presence per domain is NOT repeated here: register_v1.yaml owns
     # `image_share` and `tables_expected`, and the validator asserts they agree.
   templates:            # one layout template per domain (D43/D54)
@@ -76,12 +111,31 @@ proposed:
     form_government: form_fields
     legal_contract: contract_clauses
     magazine_article: magazine_feature
-    manga: manga_panels
+    manga: text_sample
     medical_record: medical_form
     news_web: news_columns
     poster: poster_display
     technical_manual: manual_steps
     website: web_page
+  # Dimensions at fixed.dpi_render. Display pages use the supplied canvases and rolls
+  # keep their narrow width. Full-sheet sales invoices use the office paper mix above.
+  document_formats:
+    poster_display:
+      size_choices_px: [[1200, 1600], [1400, 1000], [1100, 1800]]
+      margin_scale: 0.72
+      display_fonts:  # OFL families from fonts_v1.yaml, resolved locally
+        Aref Ruqaa: old/zilber_ocr/data/diverse/fonts/aref-ruqaa/ArefRuqaa-Regular.ttf
+        Markazi Text: old/zilber_ocr/data/diverse/fonts/markazi-text/MarkaziText[wght].ttf
+        Mirza: old/zilber_ocr/data/diverse/fonts/mirza/Mirza-Bold.ttf
+        Rakkas: old/zilber_ocr/data/diverse/fonts/rakkas/Rakkas-Regular.ttf
+        Vibes: old/zilber_ocr/data/diverse/fonts/vibes/Vibes-Regular.ttf
+    web_page:
+      size_choices_px: [[1600, 1450], [1800, 1500], [1080, 1850]]
+      margin_scale: 0.6
+      height_growth: 1.25       # preserve viewport width if the copy needs more room
+    roll_receipt:
+      size_choices_px: [[500, 2000], [600, 2100]]
+      margin_scale: 0.38
   display_domains: [magazine_article, manga, poster]
   literary_domain: book_literary
   display_share: 0.45
@@ -97,6 +151,19 @@ proposed:
     licence_recorded_per_image: true
     fallback: coco
     never: [generated_logos_of_real_organisations, real_person_portraits]
+    # D69: where a real image exists for a slot it is placed as `real_source`; the
+    # fit is `contain` (never a crop), so an image is never silently reframed to a
+    # slot and its own aspect ratio survives into the page.
+    aspect_ratio_policy: contain_no_crop
+    attribution: per_image_sidecar   # assets/<unit>/figure_attribution.json
+    curation:                # D67: a script cannot look at a picture, so a human does
+      tool: scripts/review_real_images.py
+      approval_requires: [approved_by, approved_on]   # an unsigned flag is not a decision
+      per_image_decision: true
+      bulk_approval: false   # no --approve-all: it would be the same as having no gate
+      release_flag: --require-approved
+      # Absence of the release flag is allowed only as a rehearsal: the run record then
+      # says require_approved: false and the run must not be released.
   figures:
     # Page furniture for image-bearing pages. `generated_illustration` is stated
     # explicitly: these bitmaps are illustrations, never measurements and never
@@ -105,25 +172,36 @@ proposed:
     real_sourcing:
       source: wikimedia_commons
       licence_recorded_per_image: true
-      pending: [fetch_and_attribute_manifest, aspect_ratio_policy]
+      resolved: [fetch_and_attribute_manifest, aspect_ratio_policy]
+      manifest: scripts/fetch_real_images.py
+      aspect_ratio_policy: contain_no_crop
+      licence_allowlist: [CC0, PD, CC-BY-4.0, CC-BY-SA-4.0, CC-BY-3.0, CC-BY-SA-3.0]
     kind_by_domain:
-      academic_paper: bar_chart
+      academic_paper: column
       administrative_letter: photo
-      banking_insurance: line_chart
+      banking_insurance: line
       book_literary: photo
       court_judgment: photo
       educational: diagram
       financial_invoice: barcode
-      form_government: photo
+      form_government: emblem
       legal_contract: photo
       magazine_article: photo
-      manga: photo
-      medical_record: line_chart
+      manga: none            # user-sourced screenshots
+      medical_record: line
       news_web: photo
-      poster: diagram
-      technical_manual: diagram
-      website: photo
+      poster: none           # real, matched photos when present
+      technical_manual: flowchart
+      website: none          # the document is already a website
     text_inside_images: latin_and_numerals_only  # no shaping-dependent Persian in a bitmap
+    pools_note: >
+      `kind_by_domain` is the domain's primary kind and the value the matrix declares;
+      the renderer rotates through per-domain pools so a second figure slot differs from
+      the first (render/figures.py DOMAIN_FIGURE_POOL, checked by the validator).
+      `emblem` is a drawn generic mark: the local `thesvg` copy holds real brand logos
+      under CC0/MIT/Apache licences, and none of them is ever placed on a page (see
+      `real_images.never`): a synthetic Persian letter carrying a real company's mark
+      would assert an endorsement that does not exist.
   profiles:
     P0:
       benchmark_construction: []
@@ -141,6 +219,11 @@ proposed:
            params: {alpha: [0.03, 0.10], blur_px: [1.5, 3.5], shift_px: [2, 9]}}
         - {name: uneven_illumination, benchmark_token: uneven_illumination,
            probability: 0.8, params: {strength: [0.06, 0.22], sigma: [0.30, 0.60]}}
+        - {name: paper_texture, benchmark_token: uneven_illumination, probability: 0.85,
+           params: {strength: [0.04, 0.14], grain: [0.004, 0.018], cast: [0.0, 0.03]}}
+        - {name: speckle, benchmark_token: aging, probability: 0.7,
+           params: {density: [0.00005, 0.0004], size_px: [1, 3],
+                    darkness: [0.10, 0.35], bright_share: [0.10, 0.40]}}
         - {name: jpeg, benchmark_token: jpeg_q40_75, probability: 1.0,
            params: {quality: [40, 75]}}
         - {name: mild_blur, benchmark_token: mild_blur, probability: 0.7,
@@ -158,7 +241,12 @@ proposed:
            params: {degrees: [-2.0, 2.0]}}
         - {name: shadow_gradient, benchmark_token: shadow_gradient, probability: 0.8,
            params: {strength: [0.10, 0.34], extent: [0.15, 0.50],
-                    side: [bottom, left, right, top]}}
+                    side: [bottom, left, right, top], layers: [1, 2]}}
+        - {name: flashlight, benchmark_token: shadow_gradient, probability: 0.35,
+           params: {strength: [0.10, 0.35], radius: [0.18, 0.45],
+                    falloff: [0.6, 1.6], warmth: [0.0, 0.05]}}
+        - {name: background_hue, benchmark_token: shadow_gradient, probability: 0.6,
+           params: {strength: [0.01, 0.05]}}
         - {name: moire, benchmark_token: moire, probability: 0.5,
            params: {amplitude: [0.02, 0.08], period_px: [3, 12]}}
         - {name: downscale, benchmark_token: downscale_120_200dpi, probability: 1.0,
@@ -175,8 +263,6 @@ proposed:
     printer: tbd           # must be a plain laser/inkjet; no device profile asserted
     pending: [printer_model, paper_stock, capture_devices, lighting_setup]
 
-# D60: implemented is not admitted. An effect reaches a profile only when the matrix
-# says so, and the decision is recorded here either way. Default is `not_selected`:
 # a benchmark that adds an axis nobody asked for costs evaluation time on every model
 # and can damage ground truth (a crease or a stamp over a glyph is a mis-OCR waiting to
 # be scored as a model error).
@@ -208,3 +294,43 @@ gallery:
     The sample the user approves before the 4,500-page render. It is deliberately
     small enough to read page by page and wide enough to show every template,
     both degradation families and both colour modes.
+
+# A2/A3: the geometry fix and the realism work are implemented but not yet approved by a
+# gate. `render_pages.py` refuses to render while an amendment here is `proposed` unless
+# `--allow-proposed` is passed, so a corpus artefact cannot be produced from a config that
+# the render matrix has not accepted.
+amendments:
+  - id: A2
+    title: page geometry realised from the nominal page key
+    report: docs/reports/2026-11-24_gate4_amendment_a2_page_geometry.md
+    status: approved
+    approved_on: 2026-11-25
+    decision: D63
+    verified_on: artifacts/render/core-a2b-20261125T140000Z
+    affects: [fixed.page_sizes, fit_ladder]
+  - id: A3
+    title: rendering realism -- per-page style variation, real charts and assets
+    report: docs/reports/2026-11-24_gate4_amendment_a3_rendering_realism.md
+    status: proposed
+    decision: D62        # the layout-portfolio gap A3 responds to (report header)
+    affects:
+      [proposed.variation, proposed.signatures, proposed.assets,
+       proposed.profiles.P1a, proposed.profiles.P1b, proposed.figures.kind_by_domain]
+  - id: A4
+    title: poster and manga are text samples; real images are sourced and attributed
+    report: docs/reports/2026-11-26_gate4_amendment_a4_text_samples_real_images.md
+    status: proposed
+    decisions: [D69, D70]   # D70: the clearance is signed; the fetch honours throttle
+    affects: [proposed.real_images, proposed.real_images.curation, proposed.figures.real_sourcing]
+  - id: A5
+    title: designed posters, HTML websites, sales invoices and roll receipts
+    report: docs/reports/2026-11-30_gate4_category_refresh.md
+    status: proposed
+    decision: D71
+    affects: [proposed.templates, proposed.document_formats, proposed.proportions]
+  - id: A6
+    title: reverse-side show-through from a separate clean page
+    report: docs/reports/2026-11-30_gate4_category_refresh.md
+    status: proposed
+    decision: D72
+    affects: [proposed.profiles.P1a]

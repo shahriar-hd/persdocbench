@@ -10,8 +10,9 @@ assert the invariants that matter without WeasyPrint installed:
   render; this module is where the rule is kept.
 * **A table is a table.** ``header``/``rows`` become ``<table>``, never ``|``
   prose; a table that cannot be built is dropped and counted, not faked.
-* **Display text stays display text.** Manga bubbles and poster copy keep their
-  own elements instead of being dressed up as paragraphs.
+* **Decorations do not supply text.** Posters, sites and sales documents place
+  the same blocks into more specific HTML layouts. Historical comic recipes
+  retain their template names for inspection.
 
 Templates are CSS fragments over one shared base. Adding a template is adding a
 fragment; it cannot change the block mapping.
@@ -20,8 +21,11 @@ fragment; it cannot change the block mapping.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from html import escape
 from typing import Any
+
+from . import designs
 
 __all__ = [
     "DOMAIN_TEMPLATE",
@@ -33,7 +37,10 @@ __all__ = [
     "document_html",
     "layout_family",
     "page_css",
+    "page_dimensions_pt",
+    "page_setup",
     "render_blocks",
+    "signature_html",
     "template_for",
 ]
 
@@ -186,22 +193,48 @@ def _figure_html(block: dict[str, Any], cls: str, src: str | None) -> str:
     return f'<div class="{cls}">{img}{cap}</div>'
 
 
+def _inject_id(html: str, block_id: str) -> str:
+    """Put ``id="{block_id}"`` on the outermost tag of a block's HTML.
+
+    Gate-5 derives ground truth from the layout tree, and that needs each block's
+    boxes to be attributable to the content block that produced them. Injecting the
+    attribute into the existing first tag (rather than wrapping the block in another
+    element) keeps the generated box tree unchanged, so a page laid out today and a
+    page laid out with ids are the same page.
+    """
+    if not html.startswith("<"):
+        return html
+    close = html.find(">")
+    if close < 0:
+        return html
+    name_end = 1
+    while name_end < close and html[name_end] not in " \t\n/>":
+        name_end += 1
+    return f'{html[:name_end]} id="{block_id}"{html[name_end:]}'
+
+
 def render_blocks(
     blocks: list[dict[str, Any]],
     *,
     figure_src: Any = None,
     skip: list[str] | None = None,
+    block_ids: bool = False,
+    template: str = "",
+    design: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Render blocks to an HTML body.
 
     ``figure_src`` is called with the figure block and returns an image URL or
     ``None`` (then a placeholder box is drawn). ``skip`` collects block types
     that produced no HTML, so a caller can report *why* a page is short instead
-    of discovering a missing element later.
+    of discovering a missing element later. With ``block_ids`` each rendered block
+    carries ``id="b<index>"``, where the index is the block's position in ``blocks``
+    (so the id names the content block, not the render order).
     """
-    parts: list[str] = []
+    parts: list[tuple[str, str, str]] = []
     counts: dict[str, int] = {}
-    for block in blocks:
+    n_ids = 0
+    for index, block in enumerate(blocks):
         btype = str(block.get("type") or "paragraph")
         cls = _class_for(block)
         html = ""
@@ -238,11 +271,20 @@ def render_blocks(
             text = str(block.get("text") or "").strip()
             html = f'<p class="{cls}">{escape(text)}</p>' if text else ""
         if html:
-            parts.append(html)
+            if block_ids:
+                html = _inject_id(html, f"b{index}")
+                n_ids += 1
+            parts.append((str(block.get("role") or ""), btype, html))
             counts[btype] = counts.get(btype, 0) + 1
         elif skip is not None and btype not in skip:
             skip.append(btype)
-    return "\n".join(parts), counts
+    if block_ids:
+        # Recording the count lets a recipe assert that every block that reached the page
+        # is addressable by the annotation tool, rather than trusting the flag.
+        counts["block_ids"] = n_ids
+    if template in designs.DESIGNED_TEMPLATES:
+        return designs.compose(parts, template, design or {}), counts
+    return "\n".join(html for _, _, html in parts), counts
 
 
 # --------------------------------------------------------------------------- #
@@ -259,16 +301,19 @@ h2 { margin: 8pt 0 3pt; line-height: 1.3; }
 .para { margin: 0 0 4pt; text-align: justify; }
 ul.list { margin: 3pt 0 5pt; padding-inline-start: 14pt; }
 ul.list li { margin: 0 0 2pt; }
-table.data { border-collapse: collapse; width: 100%; margin: 5pt 0; }
-table.data th, table.data td { border: 0.6pt solid #3d3d3d; padding: 2.5pt 4pt; }
+table.data { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 5pt 0; }
+table.data th, table.data td { border: 0.6pt solid #3d3d3d; padding: 2.5pt 4pt;
+                            overflow-wrap: anywhere; }
 table.data th { background: #ececec; font-weight: bold; }
 .fields { margin: 4pt 0; }
 .field { display: flex; gap: 6pt; margin: 0 0 2pt; }
 .flabel { min-width: 30%; color: #333; }
 .fvalue { border-bottom: 0.4pt dotted #888; flex: 1; }
 .figure { margin: 6pt 0; text-align: center; page-break-inside: avoid; }
-.figure img { max-width: 100%; height: auto; }
-.figbox { width: 100%; height: 46mm; border: 0.5pt dashed #999; background: #f6f6f6; }
+.figure img { width: auto; height: auto; }
+.signature-img { margin: 10pt 0 2pt 0; page-break-inside: avoid; }
+.signature-img img { max-width: 100%; height: auto; }
+.figbox { width: 40%; height: 28mm; margin: auto; border: 0.5pt dashed #999; background: #f6f6f6; }
 .figcaption { font-size: 0.86em; color: #333; margin-top: 2pt; }
 table.data caption { text-align: start; font-size: 0.92em; margin-bottom: 3pt; caption-side: top; }
 .dialogue .narration { font-size: 0.92em; color: #333; margin: 0 0 4pt 0; }
@@ -335,46 +380,31 @@ TEMPLATES: dict[str, str] = {
     .sidebar { border: 0.6pt solid #666; background: #f6f6f6; padding: 5pt 7pt; margin: 6pt 0;
                font-size: 0.92em; }
     """,
-    "web_page": """
-    .navbar { display: flex; gap: 8pt; border-bottom: 1pt solid #444; padding-bottom: 3pt;
-              margin-bottom: 6pt; font-size: 0.9em; }
-    .navbar .nav-item { border: 0.4pt solid #aaa; border-radius: 2pt; padding: 1pt 5pt; }
-    .hero { border: 0.5pt solid #777; background: #f0f0f0; padding: 8pt; margin-bottom: 6pt; }
-    .cards { display: flex; flex-wrap: wrap; gap: 4pt; }
-    .card { flex: 1 1 30%; border: 0.5pt solid #999; border-radius: 2pt; padding: 4pt 5pt;
-            font-size: 0.9em; }
-    .sidebar { border: 0.5pt solid #999; background: #f6f6f6; padding: 5pt 6pt; margin-top: 6pt;
-               font-size: 0.9em; }
-    .footer { border-top: 0.5pt solid #888; margin-top: 8pt; font-size: 0.85em; color: #444; }
-    """,
-    "poster_display": """
-    .doc-title { text-align: center; font-size: 2.6em; line-height: 1.15; }
-    .doc-subtitle { text-align: center; font-size: 1.2em; }
-    .panel { border: 1.2pt solid #222; padding: 6pt 8pt; margin: 7pt 0; text-align: center; }
-    .cta { background: #222; color: #fff; display: inline-block; padding: 4pt 12pt;
-           border-radius: 3pt; font-size: 1.1em; }
-    .details { border-top: 0.8pt solid #555; margin-top: 8pt; padding-top: 4pt; font-size: 0.95em; }
-    .frame { border: 2pt solid #222; padding: 8pt; }
-    """,
+    "web_page": ".figbox { display: none; }",
+    "poster_display": ".figbox { display: none; }",
     "manga_panels": """
-    .panels { display: flex; flex-wrap: wrap; gap: 4pt; }
-    .panel { flex: 1 1 44%; border: 1.4pt solid #111; min-height: 34mm; padding: 4pt; }
-    .bubbles { gap: 3pt; }
-    p.bubble { border-radius: 9pt; font-size: 0.98em; }
-    .sfx { font-size: 1.3em; color: #444; transform: rotate(-4deg); }
+    /* Retained for historical recipes. */
     """,
-    "invoice_table": """
-    .inv-head { display: flex; justify-content: space-between; border-bottom: 1pt solid #333;
-                padding-bottom: 3pt; }
-    .inv-meta { display: flex; gap: 10pt; flex-wrap: wrap; font-size: 0.9em; margin: 5pt 0; }
-    .totals { width: 55%; margin-inline-start: auto; border-collapse: collapse; }
-    .totals td { border: 0.5pt solid #666; padding: 2.5pt 4pt; }
-    .totals tr:last-child td { font-weight: bold; background: #eee; }
-    .terms { font-size: 0.82em; color: #444; margin-top: 6pt; border-top: 0.4pt solid #aaa;
-             padding-top: 3pt; }
-    .barcode { height: 12mm; background: repeating-linear-gradient(90deg, #000 0 1pt,
-               #fff 1pt 3pt); margin-top: 6pt; }
+    "text_sample": """
+    /* Historical comic proof layout. */
+    .doc-title { font-size: 1.9em; line-height: 1.2; margin-bottom: 6pt; }
+    .doc-subtitle { font-size: 1.08em; }
+    .bubbles { display: block; }
+    p.bubble { border: none; border-radius: 0; padding: 0; margin: 0 0 4pt 0;
+               max-width: 100%; background: transparent; }
+    /* No ``::before`` dash and no bubble outline. Generated content would enter the PDF
+       text layer, and then a character would sit on the page that no block produced --
+       the ground truth is derived per block (D64), so the page must carry exactly the
+       block's characters and nothing the CSS added. */
+    /* No image was sourced for this slot, and nothing is drawn in its place. The
+       placeholder collapses to zero height with no border rather than the shared
+       dashed box: a dashed frame is itself a piece of poster furniture, and the point
+       of this template is that synthetic poster/manga pages carry none. The caption,
+       if the block has one, is real content and still renders. */
+    .figbox { height: 0; border: none; background: transparent; margin: 0; }
     """,
+    "invoice_table": "",
+    "roll_receipt": "",
     "form_fields": """
     .form-head { border-bottom: 1pt solid #333; padding-bottom: 3pt; margin-bottom: 5pt; }
     .section { border: 0.6pt solid #666; padding: 5pt 6pt; margin: 5pt 0; }
@@ -436,10 +466,10 @@ DOMAIN_TEMPLATE: dict[str, str] = {
     "form_government": "form_fields",
     "legal_contract": "contract_clauses",
     "magazine_article": "magazine_feature",
-    "manga": "manga_panels",
+    "manga": "text_sample",
     "medical_record": "medical_form",
     "news_web": "news_columns",
-    "poster": "poster_display",
+    "poster": designs.POSTER,
     "technical_manual": "manual_steps",
     "website": "web_page",
 }
@@ -450,7 +480,6 @@ TEMPLATE_COLUMNS: dict[str, int] = {
     "paper_two_column": 2,
     "news_columns": 3,
     "magazine_feature": 2,
-    "manga_panels": 2,
 }
 
 DEFAULT_TEMPLATE = "letter"
@@ -473,12 +502,14 @@ TEMPLATE_LAYOUT: dict[str, str] = {
     "worksheet": "single_column_letter",
     "book_page": "book_page",
     "invoice_table": "table_dominant",
+    "roll_receipt": "table_dominant",
     "form_fields": "form_grid",
     "medical_form": "form_grid",
     "news_columns": "three_column_news",
     "magazine_feature": "mixed_banner",
     "manga_panels": "manga_page",
     "poster_display": "poster_layout",
+    "text_sample": "single_column_letter",
     "web_page": "website_layout",
 }
 
@@ -508,27 +539,168 @@ def template_for(domain: str) -> str:
     return DOMAIN_TEMPLATE.get(domain, DEFAULT_TEMPLATE)
 
 
+#: Nominal page boxes in PostScript points (1 pt = 1/72 in). These are the sizes
+#: a rendered PDF must actually carry; :func:`page_dimensions_pt` is the single
+#: authority used to check the artefact, not the caller's intention.
+PAGE_SIZES_PT: dict[str, tuple[float, float]] = {
+    "A3": (841.89, 1190.551),
+    "A4": (595.276, 841.89),
+    "A5": (419.528, 595.276),
+    "A6": (297.638, 419.528),
+}
+_CUSTOM_SIZE = re.compile(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)pt")
+
+
+def custom_page_key(width_px: int, height_px: int, dpi: int) -> str:
+    """Name a physical page given its raster dimensions at the reference DPI."""
+    return f"{width_px * 72 / dpi:g}x{height_px * 72 / dpi:g}pt"
+
+
+def page_setup(page: str) -> tuple[str, str]:
+    """``A3_portrait`` -> ``("A3", "portrait")``.
+
+    The render matrix names pages ``<ISO>_<orientation>``; CSS wants ``A3 portrait``.
+    The translation lives here so a caller cannot hand WeasyPrint a page keyword it
+    will silently ignore (measured 2026-11-24: every page came out A4 because the
+    raw key was passed through, and an invalid ``size`` declaration is dropped).
+    """
+    name = str(page).strip()
+    custom = _CUSTOM_SIZE.fullmatch(name)
+    if custom is not None:
+        width, height = map(float, custom.groups())
+        return name, "landscape" if width > height else "portrait"
+    if name.endswith("_landscape"):
+        return name[: -len("_landscape")], "landscape"
+    if name.endswith("_portrait"):
+        return name[: -len("_portrait")], "portrait"
+    return name, "portrait"
+
+
+def page_dimensions_pt(page: str) -> tuple[float, float]:
+    """Nominal ``(width, height)`` in points for a page key, orientation applied."""
+    size, orientation = page_setup(page)
+    custom = _CUSTOM_SIZE.fullmatch(size)
+    if custom is not None:
+        return float(custom[1]), float(custom[2])
+    w, h = PAGE_SIZES_PT.get(size, PAGE_SIZES_PT["A4"])
+    return (h, w) if orientation == "landscape" else (w, h)
+
+
+# A figure may occupy at most this share of the page's *content height*. The bound is not
+# cosmetic: weasyprint 70.0 balances a multi-column body by moving an unbreakable block
+# (``.figure`` is ``page-break-inside: avoid``) into a column, and a block taller than the
+# balanced column makes it assert ``not page_is_empty`` -- measured 2026-11-25, a 906x724
+# figure on an A4-landscape two-column page aborted the whole run at unit 31 of 1,500.
+# 0.42 of the content height is comfortably below the measured failure threshold (0.43-0.46)
+# and is expressed per page size and margin, so it moves with the sheet rather than the file.
+FIGURE_MAX_CONTENT_SHARE = 0.42
+INLINE_FIGURE_WIDTH_PERCENT = 40
+
+
+def content_height_pt(page: str = "A4_portrait", margin_cm: float = 1.8) -> float:
+    """Height of the page's content box in points (nominal page less both margins)."""
+    _width, height = page_dimensions_pt(page)
+    return max(1.0, height - 2.0 * float(margin_cm) / 2.54 * 72.0)
+
+
+def figure_max_height_pt(page: str = "A4_portrait", margin_cm: float = 1.8) -> float:
+    """Upper bound on a laid-out figure image, in points, for one page and margin."""
+    return round(FIGURE_MAX_CONTENT_SHARE * content_height_pt(page, margin_cm), 1)
+
+
 def page_css(
     *,
-    size: str = "A4",
-    orientation: str = "portrait",
+    page: str = "A4_portrait",
+    size: str | None = None,
+    orientation: str | None = None,
     margin_cm: float = 1.8,
     font_pt: float = 11.0,
     family: str = "Sahel",
     template: str = DEFAULT_TEMPLATE,
+    style: Mapping[str, Any] | None = None,
+    design: Mapping[str, Any] | None = None,
 ) -> str:
-    """Full stylesheet: page box + base rules + one template fragment."""
+    """Full stylesheet: page box + base rules + one template fragment.
+
+    ``page`` is the render-matrix key (``A5_portrait``); ``size``/``orientation`` are
+    still accepted for callers that already hold the split pair, but both are routed
+    through :func:`page_setup` so neither form can emit an invalid ``@page`` rule.
+    ``style`` carries the per-page variation (weight, colour, columns, background)
+    described in :mod:`persdocbench.render.style`.
+    """
+    resolved_size, resolved_orientation = page_setup(size or page)
+    custom = _CUSTOM_SIZE.fullmatch(resolved_size)
+    if orientation and custom is None:
+        resolved_orientation = page_setup(f"x_{orientation}")[1]
+    if custom is None:
+        fig_key = f"{resolved_size}_{resolved_orientation}"
+        size_css = f"{resolved_size} {resolved_orientation}"
+    else:
+        fig_key = resolved_size
+        size_css = f"{custom[1]}pt {custom[2]}pt"
     fragment = TEMPLATES.get(template, "")
+    st = dict(style or {})
+    weight = int(st.get("font_weight") or 400)
+    font_style = str(st.get("font_style") or "normal")
+    colour = str(st.get("colour") or "#111111")
+    background = st.get("background_css") or ""
+    border = st.get("border_css") or ""
+    columns = int(st.get("columns") or 0)
+    column_css = ""
+    if columns > 1:
+        # The columns go on `body`, which is what wraps the page. A `.doc-body` selector
+        # would be dead CSS: nothing in the generated markup carries that class, so the
+        # column axis would be declared, validated and never drawn (found while testing
+        # the A3 style axis against the layout tree).
+        gap = 1.2 * font_pt
+        column_css = (
+            f"body {{ column-count: {columns}; column-gap: {gap:.1f}pt; "
+            "column-rule: 0.3pt solid #dddddd; }"
+        )
+    fig_cap = (
+        ".figure img, .signature-img img { max-height: "
+        f"{figure_max_height_pt(fig_key, margin_cm)}pt; }}"
+        f".figure img {{ max-width: {INLINE_FIGURE_WIDTH_PERCENT}%; }}"
+    )
+    screen = ""
+    if template in designs.DESIGNED_TEMPLATES:
+        width_pt, _ = page_dimensions_pt(fig_key)
+        screen = (
+            "@media screen { body { box-sizing: border-box; "
+            f"max-width: {width_pt}pt; padding: {margin_cm}cm; margin: 0 auto; }} }}"
+        )
     return f"""
-    @page {{ size: {size} {orientation}; margin: {margin_cm}cm; }}
-    body {{ font-family: "{family}", serif; font-size: {font_pt}pt; line-height: 1.55; }}
+    @page {{ size: {size_css}; margin: {margin_cm}cm; }}
+    {BASE_CSS}
+    body {{ font-family: "{family}", serif; font-size: {font_pt}pt; line-height: 1.55;
+            font-weight: {weight}; font-style: {font_style}; color: {colour}; }}
     .doc-title {{ font-size: {font_pt * 1.4:.1f}pt; }}
     .doc-subtitle {{ font-size: {font_pt * 1.05:.1f}pt; }}
     h2 {{ font-size: {font_pt * 1.15:.1f}pt; }}
     table.data th, table.data td {{ font-size: {font_pt * 0.86:.1f}pt; }}
-    {BASE_CSS}
+    {column_css}
+    {background}
+    {border}
     {fragment}
+    {fig_cap}
+    {designs.design_css(template, design or {})}
+    {screen}
     """
+
+
+def signature_html(src: str, *, width_pct: float = 22.0, alt: str = "") -> str:
+    """A signature block for a page that is signed in reality.
+
+    Page furniture, not content: the stroke is a bitmap, so it contributes no text box to
+    the layout tree and can never be mistaken for ground-truth text. It is emitted as
+    alpha-only PNG by :func:`persdocbench.render.assets.write_signature_png`, so the
+    sheet's own paper, shadow and colour cast still show through the ink.
+    """
+    return (
+        f'<div class="signature-img" id="signature">'
+        f'<img src="{escape(src)}" alt="{escape(alt)}" '
+        f'style="width:{float(width_pct):.1f}%"></div>'
+    )
 
 
 def document_html(

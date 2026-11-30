@@ -22,41 +22,98 @@ annotation material.
 
 from __future__ import annotations
 
+import math
 import zlib
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
+
+from .charts import CHART_KINDS, chart_image
 
 __all__ = [
     "DOMAIN_FIGURE_KIND",
+    "DOMAIN_FIGURE_POOL",
     "FIGURE_KINDS",
+    "FIGURE_SOURCES",
+    "NONE_KIND",
+    "NO_FIGURE_DOMAIN",
     "figure_image",
+    "figure_kind_for",
     "figure_source_label",
 ]
 
-#: Domain -> figure kind. A chart-bearing domain gets a chart; domains whose
-#: figures are illustrative get a photo-like block, and an invoice gets a barcode.
+#: A slot with this kind takes a sourced image or stays empty.
+NONE_KIND = "none"
+
+#: The closed vocabulary a recipe's ``figure_source`` may hold. ``mixed`` exists because a
+#: page can legitimately carry one sourced photograph and one drawn diagram, and calling
+#: that page ``generated_illustration`` would hide the photograph.
+FIGURE_SOURCES: tuple[str, ...] = (
+    "real_source",
+    "generated_illustration",
+    "mixed",
+    "none",
+)
+
+NO_FIGURE_DOMAIN: frozenset[str] = frozenset({"manga", "poster", "website"})
+
+#: Domain -> primary figure kind for a domain. A chart-bearing domain gets a chart;
+#: domains whose figures are illustrative get a photo-like block, and an invoice
+#: gets a barcode. Kept in agreement with ``rendering_v1.yaml`` by the validator.
 DOMAIN_FIGURE_KIND: dict[str, str] = {
-    "academic_paper": "bar_chart",
+    "academic_paper": "column",
     "administrative_letter": "photo",
-    "banking_insurance": "line_chart",
+    "banking_insurance": "line",
     "book_literary": "photo",
     "court_judgment": "photo",
     "educational": "diagram",
     "financial_invoice": "barcode",
-    "form_government": "photo",
+    "form_government": "emblem",
     "legal_contract": "photo",
     "magazine_article": "photo",
-    "manga": "photo",
-    "medical_record": "line_chart",
+    "manga": "none",
+    "medical_record": "line",
     "news_web": "photo",
-    "poster": "diagram",
-    "technical_manual": "diagram",
-    "website": "photo",
+    "poster": "none",
+    "technical_manual": "flowchart",
+    "website": "none",
 }
 
-FIGURE_KINDS = ("bar_chart", "line_chart", "diagram", "photo", "barcode")
+FIGURE_KINDS = (
+    *CHART_KINDS,
+    "bar_chart",
+    "line_chart",
+    "diagram",
+    "flowchart",
+    "photo",
+    "map",
+    "screenshot",
+    "emblem",
+    "barcode",
+)
+
+#: Per-domain pools. The first entry is the domain's primary kind and is the value
+#: the render matrix declares; the rest are drawn per figure so two figures in one
+#: domain do not have to look alike (2026-11-24 request: real-looking, varied images).
+DOMAIN_FIGURE_POOL: dict[str, tuple[str, ...]] = {
+    "academic_paper": ("column", "line", "xy", "bar", "area"),
+    "administrative_letter": ("photo", "map", "diagram"),
+    "banking_insurance": ("line", "column", "pie", "emblem"),
+    "book_literary": ("photo", "photo", "map"),
+    "court_judgment": ("photo", "diagram"),
+    "educational": ("diagram", "pie", "doughnut", "xy", "flowchart"),
+    "financial_invoice": ("barcode", "column", "bar"),
+    "form_government": ("emblem", "screenshot", "column"),
+    "legal_contract": ("photo", "diagram"),
+    "magazine_article": ("photo", "pie", "area_100", "photo"),
+    "manga": (),
+    "medical_record": ("line", "column", "area_stacked", "bar"),
+    "news_web": ("photo", "combo", "column_stacked", "photo"),
+    "poster": (),
+    "technical_manual": ("flowchart", "diagram", "column", "combo"),
+    "website": (),
+}
 
 
 def _rng(kind: str, seed: int) -> np.random.Generator:
@@ -146,23 +203,208 @@ def _diagram(w: int, h: int, rng: np.random.Generator) -> Image.Image:
 
 
 def _photo(w: int, h: int, rng: np.random.Generator) -> Image.Image:
-    """A soft, blurred, tinted block: a photograph stand-in, obviously not a photo."""
-    base = rng.normal(0.5, 0.12, size=(h // 24 + 2, w // 24 + 2, 3))
-    ys = np.linspace(0, base.shape[0] - 1, h)
-    xs = np.linspace(0, base.shape[1] - 1, w)
-    yy, xx = np.meshgrid(ys, xs, indexing="ij")
-    y0, x0 = np.floor(yy).astype(int), np.floor(xx).astype(int)
-    y1, x1 = np.clip(y0 + 1, 0, base.shape[0] - 1), np.clip(x0 + 1, 0, base.shape[1] - 1)
-    fy, fx = (yy - y0)[:, :, None], (xx - x0)[:, :, None]
-    top = base[y0, x0] * (1 - fx) + base[y0, x1] * fx
-    bot = base[y1, x0] * (1 - fx) + base[y1, x1] * fx
-    arr = top * (1 - fy) + bot * fy
-    tint = np.array([0.94, 0.97, 1.02], dtype=np.float32)
-    grad = np.linspace(1.06, 0.86, h, dtype=np.float32)[:, None, None]
-    arr = np.clip(arr * tint * grad, 0.0, 1.0)
+    """A soft, blurred, tinted scene: a photograph stand-in, obviously not a photo.
+
+    Structured rather than a flat noise field: a sky gradient, a horizon, a few
+    soft masses, vignetting and a little grain. It is still labelled a generated
+    illustration everywhere it is placed.
+    """
+    horizon = int(h * rng.uniform(0.45, 0.68))
+    sky = rng.normal(0.62, 0.05, size=(3,)).clip(0.30, 0.95)
+    ground = rng.normal(0.34, 0.06, size=(3,)).clip(0.10, 0.80)
+    arr = np.zeros((h, w, 3), dtype=np.float32)
+    ramp = np.linspace(0.0, 1.0, max(1, horizon), dtype=np.float32)[:, None, None]
+    arr[:horizon] = (sky[None, None, :] * (1.0 - 0.25 * ramp)).astype(np.float32)
+    gramp = np.linspace(0.0, 1.0, h - horizon, dtype=np.float32)[:, None, None]
+    arr[horizon:] = (ground[None, None, :] * (0.92 + 0.30 * gramp)).astype(np.float32)
+    # A few soft masses on the ground line (trees, hills, a building) as blobs.
+    yy, xx = np.mgrid[0:h, 0:w]
+    for _ in range(int(rng.integers(2, 6))):
+        cx = int(rng.integers(0, w))
+        radius = int(rng.integers(max(8, h // 12), max(16, h // 3)))
+        cy = horizon + int(rng.integers(-h // 10, h // 8))
+        tint = rng.normal(0.30, 0.08, size=(3,)).clip(0.05, 0.70).astype(np.float32)
+        mask = np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * radius**2)))
+        arr = arr * (1.0 - mask[:, :, None]) + tint[None, None, :] * mask[:, :, None]
+    # Vignette + grain: the two cues that make a synthetic photo read as captured.
+    ny = (yy - h / 2) / (h / 2)
+    nx = (xx - w / 2) / (w / 2)
+    vignette = np.clip(1.0 - 0.35 * (nx**2 + ny**2), 0.45, 1.0).astype(np.float32)
+    arr = arr * vignette[:, :, None]
+    arr = arr + rng.normal(0.0, 0.012, size=(h, w, 3)).astype(np.float32)
+    arr = np.clip(arr, 0.0, 1.0)
     img = Image.fromarray((arr * 255).astype(np.uint8), "RGB")
+    return img.filter(ImageFilter.GaussianBlur(radius=max(0.6, w / 900.0)))
+
+
+def _map(w: int, h: int, rng: np.random.Generator) -> Image.Image:
+    """A schematic street map: blocks, arterials, a river, a marker.
+
+    Every label is a letter or a numeral; a map is page furniture, not geo-data.
+    """
+    img = _canvas(w, h, (246, 243, 236))
     dr = ImageDraw.Draw(img)
-    dr.rectangle([0, 0, w - 1, h - 1], outline=(160, 160, 160), width=2)
+    step_y = max(24, h // 8)
+    step_x = max(24, w // 10)
+    for gy in range(0, h, step_y):
+        for gx in range(0, w, step_x):
+            if rng.random() < 0.8:
+                shade = int(rng.integers(228, 244))
+                dr.rectangle(
+                    [gx + 3, gy + 3, gx + max(14, w // 12), gy + max(14, h // 9)],
+                    fill=(shade, shade - 3, shade - 8),
+                )
+    for _ in range(int(rng.integers(3, 6))):
+        y = int(rng.integers(int(0.1 * h), int(0.9 * h)))
+        dr.line(
+            [(0, y), (w, y + int(rng.integers(-6, 6)))], fill=(210, 205, 195), width=3
+        )
+    for _ in range(int(rng.integers(2, 5))):
+        x = int(rng.integers(int(0.1 * w), int(0.9 * w)))
+        dr.line(
+            [(x, 0), (x + int(rng.integers(-6, 6)), h)], fill=(210, 205, 195), width=3
+        )
+    y = int(rng.uniform(0.2, 0.8) * h)
+    pts = [(x, y + int(rng.integers(-10, 10))) for x in range(0, w + 1, max(20, w // 12))]
+    dr.line(pts, fill=(150, 190, 215), width=max(6, h // 22), joint="curve")
+    for _ in range(int(rng.integers(1, 4))):
+        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+        r = max(5, h // 30)
+        dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(200, 60, 60))
+        dr.text((cx + r + 3, cy - r), "A", fill=(60, 60, 60))
+    return img
+
+
+def _screenshot(w: int, h: int, rng: np.random.Generator) -> Image.Image:
+    """A software-window stand-in: chrome bar, sidebar, list rows, a mini chart."""
+    img = _canvas(w, h, (255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    dr.rectangle([0, 0, w - 1, h - 1], outline=(180, 180, 180), width=1)
+    bar = max(10, h // 10)
+    dr.rectangle([0, 0, w - 1, bar], fill=(238, 238, 240))
+    for i, colour in enumerate(((230, 90, 85), (235, 180, 70), (110, 200, 110))):
+        r = max(2, bar // 6)
+        cx = r + 4 + i * (2 * r + 4)
+        dr.ellipse([cx - r, bar // 2 - r, cx + r, bar // 2 + r], fill=colour)
+    sidebar = int(w * rng.uniform(0.16, 0.28))
+    dr.rectangle([0, bar, sidebar, h - 1], fill=(247, 247, 249))
+    for i in range(4, h - bar - 4, max(12, h // 9)):
+        dr.rectangle(
+            [8, bar + i, sidebar - 8, bar + i + max(4, h // 40)], fill=(214, 216, 220)
+        )
+    row_h = max(14, h // 9)
+    for row in range(4):
+        yy = bar + 8 + row * row_h
+        tone = 200 + (row * 5) % 40
+        dr.rectangle(
+            [sidebar + 10, yy, w - 12, yy + max(8, h // 22)],
+            fill=(tone, 240 - row * 6, 250 if row % 2 else 240),
+            outline=(226, 226, 226),
+        )
+    base = h - max(8, h // 12)
+    for i in range(6):
+        bx = sidebar + 16 + i * max(10, (w - sidebar - 40) // 8)
+        bh = int(rng.integers(max(4, h // 12), max(6, h // 4)))
+        dr.rectangle(
+            [bx, base - bh, bx + max(5, (w - sidebar) // 18), base], fill=(90, 130, 180)
+        )
+    return img
+
+
+def _flowchart(w: int, h: int, rng: np.random.Generator) -> Image.Image:
+    """A process diagram: boxes, diamonds and arrows, top to bottom."""
+    img = _canvas(w, h, (255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    n = int(rng.integers(3, 6))
+    bw = int(w * rng.uniform(0.24, 0.36))
+    bh = int(h * rng.uniform(0.10, 0.16))
+    gap = (h - n * bh) / (n + 1)
+    for i in range(n):
+        y0 = int(gap + i * (bh + gap))
+        x0 = int(w * rng.uniform(0.12, 0.55))
+        box = [x0, y0, x0 + bw, y0 + bh]
+        if i % 3 == 1:
+            cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+            dr.polygon(
+                [(cx, box[1]), (box[2], cy), (cx, box[3]), (box[0], cy)],
+                outline=(70, 90, 130),
+                fill=(232, 238, 248),
+            )
+        else:
+            dr.rectangle(box, outline=(70, 90, 130), fill=(238, 242, 250))
+        dr.text(
+            (box[0] + 6, box[1] + max(2, bh // 3)), f"{chr(65 + i)}1", fill=(40, 50, 70)
+        )
+        if i:
+            prev_x = int(w * 0.5)
+            prev_y = int(gap + (i - 1) * (bh + gap) + bh)
+            dr.line([(prev_x, prev_y), (prev_x, y0)], fill=(70, 90, 130), width=2)
+            dr.polygon(
+                [(prev_x - 4, y0 - 6), (prev_x + 4, y0 - 6), (prev_x, y0)],
+                fill=(70, 90, 130),
+            )
+    return img
+
+
+def _emblem(w: int, h: int, rng: np.random.Generator) -> Image.Image:
+    """A generic institutional mark: a ring, an abstract glyph, a number, a rule.
+
+    Deliberately *not* a real organisation's logo. The local ``thesvg`` copy holds
+    thousands of genuine brand marks under CC0/MIT/Apache licences, but putting one on
+    a synthetic Persian letter or invoice asserts an endorsement that does not exist,
+    and ``rendering_v1.real_images.never`` forbids it. A mark drawn here carries no
+    third-party rights at all: it is a generated illustration, like every other figure.
+    """
+    img = _canvas(w, h, (255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    inks = [(28, 42, 92), (96, 26, 40), (18, 72, 66), (54, 54, 58)]
+    ink = inks[int(rng.integers(len(inks)))]
+    cx, cy = w // 2, int(h * 0.42)
+    r = int(min(w, h) * rng.uniform(0.22, 0.30))
+    dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=ink, width=max(2, r // 14))
+    inner = int(r * 0.78)
+    dr.ellipse(
+        [cx - inner, cy - inner, cx + inner, cy + inner], outline=(150, 155, 165), width=1
+    )
+    form = int(rng.integers(0, 4))
+    if form == 0:  # stacked bars
+        for i in range(3):
+            bw = int(r * (0.35 + 0.35 * i))
+            by = cy - int(r * 0.35) + i * max(3, r // 6)
+            dr.rectangle([cx - bw // 2, by, cx + bw // 2, by + max(2, r // 8)], fill=ink)
+    elif form == 1:  # triangle over a bar
+        dr.polygon(
+            [
+                (cx, cy - int(r * 0.5)),
+                (cx + int(r * 0.5), cy + int(r * 0.2)),
+                (cx - int(r * 0.5), cy + int(r * 0.2)),
+            ],
+            fill=ink,
+        )
+        dr.rectangle(
+            [cx - int(r * 0.3), cy + int(r * 0.3), cx + int(r * 0.3), cy + int(r * 0.45)],
+            fill=ink,
+        )
+    elif form == 2:  # rotated square
+        s = int(r * 0.52)
+        dr.polygon([(cx, cy - s), (cx + s, cy), (cx, cy + s), (cx - s, cy)], fill=ink)
+    else:  # star of strokes
+        for k in range(6):
+            a = k * math.pi / 3.0
+            dr.line(
+                [
+                    (cx - int(r * 0.45 * math.cos(a)), cy - int(r * 0.45 * math.sin(a))),
+                    (cx + int(r * 0.45 * math.cos(a)), cy + int(r * 0.45 * math.sin(a))),
+                ],
+                fill=ink,
+                width=max(2, r // 12),
+            )
+    label = f"{chr(65 + int(rng.integers(0, 26)))}{int(rng.integers(10, 99))}"
+    dr.text((max(2, cx - 6 * len(label)), cy + r + max(2, h // 30)), label, fill=ink)
+    rule_y = cy + r + max(12, h // 12)
+    dr.line(
+        [(int(w * 0.30), rule_y), (int(w * 0.70), rule_y)], fill=(120, 124, 132), width=1
+    )
     return img
 
 
@@ -187,6 +429,10 @@ _BUILDERS: dict[str, Any] = {
     "line_chart": _line_chart,
     "diagram": _diagram,
     "photo": _photo,
+    "map": _map,
+    "screenshot": _screenshot,
+    "flowchart": _flowchart,
+    "emblem": _emblem,
     "barcode": _barcode,
 }
 
@@ -199,21 +445,41 @@ def figure_image(
     height: int = 520,
 ) -> Image.Image:
     """A deterministic generated illustration of the requested kind."""
+    w = max(32, int(width))
+    h = max(32, int(height))
+    if kind in CHART_KINDS:
+        return chart_image(kind, seed=seed, width=w, height=h)
     if kind not in _BUILDERS:
         raise ValueError(f"unknown figure kind {kind!r}")
-    img: Image.Image = _BUILDERS[kind](
-        max(32, int(width)), max(32, int(height)), _rng(kind, seed)
-    )
+    img: Image.Image = _BUILDERS[kind](w, h, _rng(kind, seed))
     return img
 
 
-def figure_kind_for(domain: str) -> str:
-    """Figure kind for a domain (unknown domains get a photo stand-in)."""
-    return DOMAIN_FIGURE_KIND.get(domain, "photo")
+def figure_kind_for(domain: str, index: int = 0) -> str:
+    """Figure kind for the ``index``-th figure slot of a domain.
+
+    The pool's first entry is the domain's declared primary kind; later slots rotate
+    through the rest, so a page with two figures does not repeat the same drawing.
+    A domain in :data:`NO_FIGURE_DOMAIN` returns ``NONE_KIND`` -- no generated image at
+    all (D69/A4) -- and an unknown domain gets the photo stand-in.
+    """
+    if domain in NO_FIGURE_DOMAIN:
+        return NONE_KIND
+    pool = DOMAIN_FIGURE_POOL.get(domain)
+    if not pool:
+        return "photo"
+    return pool[int(index) % len(pool)]
 
 
 def figure_source_label(source: str) -> str:
-    """Normalise a figure source to the vocabulary the data card uses."""
-    if source in {"real_source", "generated_illustration", "none"}:
+    """Normalise a figure source to the vocabulary the data card uses.
+
+    The vocabulary is closed on purpose. ``generated_illustration`` is drawn,
+    ``real_source`` is sourced and attributed, ``mixed`` is a page holding both, and
+    ``none`` is an empty slot. A page that holds a sourced photograph must never be
+    describable as ``generated_illustration``: that one substitution would make a
+    real-image claim unverifiable (D40, D69/A4).
+    """
+    if source in FIGURE_SOURCES:
         return source
     raise ValueError(f"unknown figure source {source!r}")

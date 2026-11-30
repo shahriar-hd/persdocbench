@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from persdocbench.content.blocks import decode as decode_blocks  # noqa: E402
+from persdocbench.content.blocks import flatten_text  # noqa: E402
 from persdocbench.content.dispatcher import Dispatcher, Request, Response  # noqa: E402
 from persdocbench.content.dotenv import load_dotenv  # noqa: E402
 from persdocbench.content.gates import (  # noqa: E402
@@ -63,6 +64,7 @@ from persdocbench.content.gates import (  # noqa: E402
     text_sha256,
     word_count,
 )
+from persdocbench.content.invoices import assemble_invoice, invoice_checks, price_plan  # noqa: E402
 from persdocbench.content.keys import KeyPool, parse_keys  # noqa: E402
 from persdocbench.content.ledger import Ledger  # noqa: E402
 from persdocbench.content.nvidia import (  # noqa: E402
@@ -95,9 +97,11 @@ class Unit:
     digit_style: str
     angle: str
     image_slot: bool = False  # D37: unit text carries a [FIG: ...] placeholder
+    document_variant: str | None = None
+    image_topic: str | None = None
 
     def meta(self) -> dict[str, object]:
-        return {
+        record: dict[str, object] = {
             "unit_id": self.unit_id,
             "domain": self.domain,
             "subject_field": self.subject_field,
@@ -106,6 +110,11 @@ class Unit:
             "angle": self.angle,
             "image_slot": self.image_slot,
         }
+        if self.document_variant:
+            record["document_variant"] = self.document_variant
+        if self.image_topic:
+            record["image_topic"] = self.image_topic
+        return record
 
 
 def _largest_remainder(total: int, shares: dict[str, float]) -> dict[str, int]:
@@ -133,6 +142,7 @@ def build_plan(
     domains: Iterable[str] | None = None,
     subject_fields: Iterable[str] | None = None,
     register: str | None = None,
+    image_topics: tuple[str, ...] = (),
 ) -> list[Unit]:
     """Allocate ``count`` units across domain × subject_field, then assign registers."""
     rng = random.Random(seed)
@@ -191,19 +201,37 @@ def build_plan(
         for sf, k in sf_alloc.items():
             cells += [sf] * k
         rng.shuffle(cells)
+        variants = tuple(
+            (prm.get("domain_spec", {}).get(domain) or {}).get("variants") or {}
+        )
         for i in range(n):
+            digit_style = rng.choices(
+                list(digit_styles), weights=list(digit_styles.values())
+            )[0]
+            angle = rng.choice(angle_ids)
+            image_slot = rng.random() < float(
+                reg["domains"][domain].get("image_share", 0.0)
+            )
+            image_topic = (
+                image_topics[i % len(image_topics)]
+                if image_topics and domain in {"poster", "website"}
+                else None
+            )
             units.append(
                 Unit(
                     unit_id=f"{domain}_{i:04d}",
                     domain=domain,
-                    subject_field=cells[i],
+                    subject_field=(
+                        prm["image_topics"][image_topic]["subject_field"]
+                        if image_topic
+                        else cells[i]
+                    ),
                     register=filled[i],
-                    digit_style=rng.choices(
-                        list(digit_styles), weights=list(digit_styles.values())
-                    )[0],
-                    angle=rng.choice(angle_ids),
-                    image_slot=rng.random()
-                    < float(reg["domains"][domain].get("image_share", 0.0)),
+                    digit_style=digit_style,
+                    angle=angle,
+                    image_slot=bool(image_topic) or image_slot,
+                    document_variant=variants[i % len(variants)] if variants else None,
+                    image_topic=image_topic,
                 )
             )
     units.sort(key=lambda u: u.unit_id)
@@ -302,7 +330,8 @@ def build_prompt(
     dlabel = prm["domain_labels"][unit.domain]
     rphrase = prm["register_phrasing"][unit.register]
     sf_label = prm["subject_field_labels"][unit.subject_field]
-    ds = (prm.get("domain_spec") or {}).get(unit.domain) or {}
+    spec = (prm.get("domain_spec") or {}).get(unit.domain) or {}
+    ds = {**spec, **(spec.get("variants") or {}).get(unit.document_variant, {})}
     lex = (
         []
         if ds.get("lexicon") == "none"
@@ -370,9 +399,17 @@ def build_prompt(
         # the generic prose line is for technical documents only.
         key = "figure_block_instruction" if json_mode else "figure_instruction"
         figure_line = str(ds.get(key) or prm.get(key, ""))
+    if unit.image_topic:
+        topic = prm["image_topics"][unit.image_topic]["fa"]
+        figure_line += f"\nموضوع ثابت عنوان، متن و عکس: {topic}"
     table_line = (
-        prm.get("table_instruction", "") if domain.get("tables_expected", 0) else ""
+        ds.get("table_instruction", prm.get("table_instruction", ""))
+        if domain.get("tables_expected", 0)
+        else ""
     )
+    if unit.domain == "financial_invoice" and unit.document_variant:
+        rows = len(price_plan(unit.unit_id, unit.document_variant))
+        table_line += f" تعداد ردیف‌ها دقیقاً {rows} باشد."
     json_line = (
         (ds.get("output_contract") or prm.get("json_instruction", ""))
         if json_mode
@@ -529,11 +566,17 @@ async def dispatch(
 
     def make(unit: Unit, model: str) -> Request:
         system, user = build_prompt(unit, reg, prm, json_mode=json_mode)
+        token_limit = (
+            prm.get("domain_spec", {})
+            .get(unit.domain, {})
+            .get("max_tokens", params["max_tokens"])
+        )
         return Request(
             prompt=user,
             model=model,
             params={
                 **params,
+                "max_tokens": int(token_limit),
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -559,7 +602,31 @@ async def dispatch(
             return raw, None
         labels = role_labels(str(req.meta["domain"]), reg, prm)
         payload, text = decode_blocks(raw, labels)
+        variant = req.meta.get("document_variant")
+        if req.meta["domain"] == "financial_invoice" and variant:
+            payload, problem = assemble_invoice(
+                payload,
+                unit_id=str(req.meta["unit_id"]),
+                variant=str(variant),
+                digit_style=str(req.meta["digit_style"]),
+            )
+            payload["provider_output"] = raw
+            if problem:
+                payload["invoice_build_error"] = problem
+            else:
+                text = flatten_text(payload["blocks"])
         return text, payload
+
+    def check_payload(payload: dict[str, Any], req: Request) -> list[str]:
+        blocks = payload["blocks"]
+        variant = req.meta.get("document_variant")
+        if req.meta["domain"] == "financial_invoice" and variant:
+            if error := payload.get("invoice_build_error"):
+                return [str(error)]
+            return invoice_checks(blocks, str(variant))
+        if req.meta.get("image_topic") and not payload["has_figure"]:
+            return ["missing_photo_description"]
+        return []
 
     def on_reject(req: Request, resp: Response, report: Any) -> None:
         """Rejected text is evidence, not noise: calibration of the hard gates
@@ -577,10 +644,17 @@ async def dispatch(
                 "digit_style": req.meta["digit_style"],
                 "angle": req.meta["angle"],
                 "image_slot": req.meta["image_slot"],
+                "document_variant": req.meta.get("document_variant"),
+                "image_topic": req.meta.get("image_topic"),
                 "reason": ",".join(report.reasons),
                 "gate": report.as_dict(),
                 "text": resp.text,
                 "text_sha256": text_sha256(resp.text),
+                **(
+                    {"provider_output": resp.payload["provider_output"]}
+                    if resp.payload and "provider_output" in resp.payload
+                    else {}
+                ),
                 "usage": resp.usage,
                 "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "provenance": "synthetic_native",
@@ -600,8 +674,18 @@ async def dispatch(
                 "digit_style": req.meta["digit_style"],
                 "angle": req.meta["angle"],
                 "image_slot": req.meta["image_slot"],
+                "document_variant": req.meta.get("document_variant"),
+                "image_topic": req.meta.get("image_topic"),
                 "text": resp.text,
                 "text_sha256": text_sha256(resp.text),
+                **(
+                    {
+                        "provider_output": resp.payload["provider_output"],
+                        "invoice_price_source": resp.payload["invoice_price_source"],
+                    }
+                    if resp.payload and "invoice_price_source" in resp.payload
+                    else {}
+                ),
                 "blocks": (resp.payload or {}).get("blocks", []),
                 "has_table": bool((resp.payload or {}).get("has_table")),
                 "has_figure": bool((resp.payload or {}).get("has_figure")),
@@ -647,6 +731,7 @@ async def dispatch(
             ledger,
             pool,
             decode=decode_answer,
+            check_payload=check_payload,
             concurrency=concurrency,
             max_attempts=max_attempts,
             backoff_base=float(gen["dispatch"]["backoff_base"]),
@@ -820,6 +905,12 @@ def main(argv: list[str] | None = None) -> int:
         "--subject-field", action="append", help="restrict to a subject field"
     )
     ap.add_argument("--register", default=None, help="force one register tier")
+    ap.add_argument(
+        "--image-topic",
+        action="append",
+        default=[],
+        help="repeatable topic ID from prompts_v1.yaml for a poster or website with a sourced photo",
+    )
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--model", default=None, help="override the candidate list")
     ap.add_argument("--concurrency", type=int, default=8)
@@ -861,6 +952,13 @@ def main(argv: list[str] | None = None) -> int:
     gen = yaml.safe_load(GEN.read_text(encoding="utf-8"))
     reg = yaml.safe_load(REG.read_text(encoding="utf-8"))
     prm = yaml.safe_load(PRM.read_text(encoding="utf-8"))
+    if args.image_topic:
+        selected_domains = set(args.only_domain or args.domain or ())
+        if not selected_domains & {"poster", "website"}:
+            ap.error("--image-topic requires a poster or website selection")
+        unknown = set(args.image_topic) - set(prm.get("image_topics", {}))
+        if unknown:
+            ap.error(f"unknown image topic(s): {sorted(unknown)}")
 
     count = args.count
     if count is None:
@@ -881,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
         domains=args.domain,
         subject_fields=args.subject_field,
         register=args.register,
+        image_topics=tuple(args.image_topic),
     )
     if args.workers > 1:
         if not 0 <= args.worker_index < args.workers:
@@ -900,9 +999,18 @@ def main(argv: list[str] | None = None) -> int:
         got = {u.unit_id for u in units}
         if got != want:
             raise SystemExit(f"unknown unit id(s): {sorted(want - got)}")
+    units = [u for u in units if not reg["domains"][u.domain].get("manual_source")]
+    if not units:
+        ap.error(
+            "no synthetic units selected; comic pages are reserved for manual sourcing"
+        )
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = Path(args.out) if args.out else ROOT / "data" / "interim" / "gen" / stamp
+    out_dir = (
+        Path(args.out).resolve()
+        if args.out
+        else ROOT / "data" / "interim" / "gen" / stamp
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     models = [args.model] if args.model else list(gen["provider"]["model_candidates"])
@@ -914,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
     # plan first, always: a run that dies must still say what it asked for
     plan_rows = []
     for unit in units:
-        system, user = build_prompt(unit, reg, prm)
+        system, user = build_prompt(unit, reg, prm, json_mode=args.format == "json")
         plan_rows.append(
             {
                 **unit.meta(),
@@ -936,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     by_table = Counter(
         bool(reg["domains"][u.domain].get("tables_expected", 0)) for u in units
     )
-    print(f"run dir     : {out_dir.relative_to(ROOT)}")
+    print(f"run dir     : {out_dir}")
     print(f"units       : {len(units)}  (seed {args.seed})")
     print(f"models      : {', '.join(models)}")
     print(f"domains     : {dict(sorted(by_domain.items()))}")
@@ -947,15 +1055,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"tbl expected: {dict(sorted(by_table.items()))}  (tables_expected)")
 
     if args.dry_run:
-        sysmsg, usermsg = build_prompt(units[0], reg, prm)
+        sysmsg, usermsg = build_prompt(
+            units[0], reg, prm, json_mode=args.format == "json"
+        )
         print("\n--- sample prompt (system) ---")
         print(sysmsg.strip())
         print("\n--- sample prompt (user) ---")
         print(usermsg.strip())
-        print(
-            f"\nplan written: {(out_dir / 'requests.jsonl').relative_to(ROOT)} "
-            f"({len(plan_rows)} rows)"
-        )
+        print(f"\nplan written: {out_dir / 'requests.jsonl'} ({len(plan_rows)} rows)")
         return 0
 
     _read_env()
@@ -1010,6 +1117,14 @@ def main(argv: list[str] | None = None) -> int:
         "workers": args.workers,
         "worker_index": args.worker_index,
         "model_candidates": models,
+        "max_tokens_by_domain": {
+            name: int(
+                prm.get("domain_spec", {})
+                .get(name, {})
+                .get("max_tokens", gen["generation"]["max_tokens"])
+            )
+            for name in sorted(by_domain)
+        },
         "provider_base_url": gen["provider"]["base_url"],
         "generation_params": gen["generation"],
         "keys_used": [k["id"] for k in result["keys"]["keys"]],  # fingerprints only
@@ -1044,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"words       : total {sum(words)}, median {manifest['words_median']}")
     print(f"soft flags  : {dict(flag_counts) or '{}'}")
     print(f"ledger      : {result['ledger']}")
-    print(f"manifest    : {(out_dir / 'manifest.json').relative_to(ROOT)}")
+    print(f"manifest    : {out_dir / 'manifest.json'}")
     for rnd in result["rounds"]:
         print(
             f"  round {rnd['model']}: sent {rnd['sent']} ok {rnd['ok']} "

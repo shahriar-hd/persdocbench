@@ -1,0 +1,73 @@
+# real_image_queries_v1.yaml -- Commons search terms per domain slot (D40, D69/A4)
+#
+# Consumed by scripts/fetch_real_images.py, which keeps only files whose licence maps
+# onto persdocbench.render.real_images.ALLOWED_LICENCES and records that licence on
+# every image. Nothing here is a licence decision; it is a *discovery* hint.
+#
+# Rules this file obeys (and the fetcher enforces):
+#   * a person is never the subject. A portrait needs a model release, which a Commons
+#     licence is not, and putting a private face on a fabricated Iranian government form
+#     would assert a relationship that does not exist (proposed.real_images.never).
+#   * an organisation's mark is never the subject. A generated letter carrying a real
+#     bank's logo claims an endorsement nobody gave.
+#   * the terms name *subjects*, not file names: "coffee shop interior", not
+#     "File:Cafe.jpg". The fetcher reads extmetadata for the licence; it cannot read
+#     intent, so intent has to be legible here.
+#
+# Domains whose declared figure kind is a drawn mark (`emblem`, `barcode`) or is
+# suppressed (poster, manga -> `none`) deliberately have no entries: a real barcode or a
+# real company emblem is not something to source, it is something to draw or omit.
+
+administrative_letter:
+  - "official building exterior"
+  - "office desk documents"
+  - "city hall facade"
+  - "public notice board"
+
+book_literary:
+  - "old library shelves"
+  - "open book pages still life"
+  - "reading room interior"
+  - "pressed flowers herbarium sheet"
+
+court_judgment:
+  - "courthouse building exterior"
+  - "wooden gavel still life"
+  - "law books shelf"
+  - "courtroom interior"
+
+legal_contract:
+  - "fountain pen on paper"
+  - "signed document close up"
+  - "archive folders shelf"
+  - "wax seal document"
+
+magazine_article:
+  - "landscape photograph mountains"
+  - "food dish still life"
+  - "city skyline dusk"
+  - "market stall produce"
+
+news_web:
+  - "street scene city"
+  - "public transport station"
+  - "weather clouds sky"
+  - "crowd at outdoor event"
+
+academic_paper:
+  - "laboratory glassware bench"
+  - "telescope observatory"
+  - "microscope specimen slide"
+  - "geological rock sample"
+
+educational:
+  - "solar system diagram"
+  - "water cycle diagram"
+  - "plant cell diagram"
+  - "geometric shapes worksheet"
+
+technical_manual:
+  - "machine parts exploded diagram"
+  - "bicycle assembly illustration"
+  - "electrical circuit diagram"
+  - "workshop tools arrangement"

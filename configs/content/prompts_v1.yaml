@@ -240,12 +240,22 @@ domain_labels:
       notes: "یادداشت‌ها"
       totals: "جمع و مانده"
   financial_invoice:
-    fa: "صورتحساب مالی"
+    fa: "فاکتور فروش یا رسید خرید"
     element_labels:
       issuer_buyer_block: "صادرکننده و خریدار"
       line_items: "ردیف‌های کالا یا خدمت"
       tax_rows: "ردیف‌های مالیات و عوارض"
       totals: "جمع کل"
+      seller: "فروشنده"
+      buyer: "خریدار"
+      invoice_details: "شناسه و تاریخ"
+      subtotal: "جمع پیش از تخفیف"
+      discount_total: "جمع تخفیف"
+      tax_total: "مالیات"
+      amount_due: "مبلغ قابل پرداخت"
+      payment: "اطلاعات پرداخت"
+      terms: "شرایط خرید"
+      signatures: "تأییدیه‌ها"
   academic_paper:
     fa: "مقالهٔ پژوهشی"
     element_labels:
@@ -372,7 +382,97 @@ subject_field_labels:
 #   rules / banned_extra are appended to the user prompt
 #   elements         narrows the section list; `lexicon: none` switches the
 #                    terminology hint off (R1/R3 become advisory waivers)
+# Subject IDs can be linked to licensed photographs in a render manifest.
+image_topics:
+  mountain_landscape:
+    subject_field: agriculture_environment
+    fa: "طبیعت‌گردی در چشم‌انداز کوهستانی، با عکس منظره و بدون نام بردن از یک کوه مشخص"
+  night_observatory:
+    subject_field: education_social
+    fa: "بازدید از رصدخانه و کار با تلسکوپ بازتابی، با عکس تلسکوپ داخل گنبد"
+  library_shelves:
+    subject_field: literature_culture
+    fa: "هفتهٔ کتاب و بازدید از کتابخانه، با عکس قفسه‌های بلند کتاب"
+  battery_circuit:
+    subject_field: engineering_technical
+    fa: "کارگاه ساخت مدار ساده با باتری ۹ ولت، LED، مقاومت و سیم، با عکس همین قطعات"
+
 domain_spec:
+  financial_invoice:
+    content_kind: transaction
+    max_tokens: 4800
+    audience_fa: مشتری و صندوق‌دار
+    length: {body_words_min: 35, body_words_max: 180, target_min: 55}
+    lexicon: none
+    waivers: [R1_terminology_density, R5_complexity]
+    voice: |
+      یک سند آموزشی فروشگاهی به فارسی بنویس. نام فروشنده و خریدار کاملاً خیالی باشد.
+      کارت، حساب، شماره تماس، نشانی دقیق، QR، شماره ملی و شناسه‌های پرداخت قابل استفاده ننویس.
+      عبارت «نمونهٔ آموزشی» را در زیرعنوان بیاور. برای جدول نام کالاهای مشخص بنویس.
+      قیمت، تعداد، تخفیف، مالیات و جمع را برنامه اضافه می‌کند. آن‌ها را در خروجی ننویس.
+      فقط JSON خام برگردان. از گزارش تحلیلی، مقدمه و نقل قواعد مالیاتی بپرهیز.
+    length_note: "اطلاعات فروشگاه، کد نمونه و شرایط خرید کوتاه باشند. گزارش یا مقدمه اضافه نکنید."
+    angle_line: "نوع هر قلم کالا مشخص باشد و از نام‌هایی مثل «محصول الف» و «کالا ۱» پرهیز کنید."
+    table_instruction: "یک جدول اقلام با عنوان ستون و سطر بسازید. تعداد یا مبلغ را وارد نکنید."
+    output_contract: |
+      فقط یک شیء JSON با کلیدهای title، subtitle و blocks.
+      نمونهٔ شکل هر عضو (مقدارهای داخل <> را با دادهٔ سند جایگزین کنید):
+      {"type":"field","role":"seller","label":"نام فروشگاه","value":"<نام خیالی>"}
+      {"type":"field","role":"buyer","label":"نام مشتری","value":"<نام خیالی، فقط برای فاکتور>"}
+      {"type":"field","role":"invoice_details","label":"شماره فیش","value":"<کد نمونه>"}
+      {"type":"table","role":"line_items","header":["<عنوان هر ستون>"],"rows":[["<خانه‌های سطر>"]]}
+      {"type":"field","role":"payment","label":"شیوه پرداخت","value":"<روش نمونه>"}
+      {"type":"paragraph","role":"terms","text":"<شرایط گارانتی یا مرجوعی>"}
+      {"type":"list","role":"signatures","items":["مهر و امضای فروشنده","امضای خریدار"]}
+      seller، buyer، invoice_details و payment عضو type=field با role، label فارسی و value هستند.
+      برای مشخصات چندگانه هر فیلد را جدا بسازید.
+      terms یک paragraph و signatures یک list از عنوان‌های کوتاه محل مهر و امضا است.
+      line_items یک table با header و rows است. طبق دستور نمونه، ترتیب ستون‌ها را حفظ کنید.
+      HTML و Markdown، تعداد، قیمت یا جمع مبالغ ننویسید.
+    variants:
+      sales_invoice:
+        rules:
+          - "فاکتور فروش قطعات رایانه باشد: کد کالا و نام قطعه، مشخصات فروشنده و خریدار، شماره فاکتور و تاریخ، روش پرداخت، شرایط گارانتی و محل امضای فروشنده و خریدار."
+          - "در جدول فقط دو ستون به همین ترتیب: کد کالا و شرح قطعه. در شرح از نام مشخص قطعه و مدل لاتین استفاده کن؛ مثلاً حافظهٔ DDR5، کارت گرافیک و خنک‌کنندهٔ پردازنده."
+      roll_receipt:
+        elements: [seller, invoice_details, line_items, payment, terms]
+        rules:
+          - "رسید باریک خرید از هایپرمارکت خیالی باشد: شعبه، صندوق، شماره فیش، تاریخ و ساعت، نوع پرداخت، شرایط تعویض. خریدار و امضا لازم نیست."
+          - "در جدول فقط یک ستون بنویس: نام کالا با نوع و وزن بسته، مثل برنج ۵ کیلویی، شیر کم‌چرب یک لیتری یا سیب قرمز. اقلام را متنوع و مشخص انتخاب کن."
+  website:
+    content_kind: display_copy
+    audience_fa: بازدیدکنندهٔ یک وب‌سایت یا فروشگاه
+    elements: [nav_header, hero_section, feature_blocks, product_details, faq, footer]
+    length: {body_words_min: 55, body_words_max: 175, target_min: 90}
+    lexicon: none
+    waivers: [R1_terminology_density, R3_numeric_density, R5_complexity]
+    voice: |
+      متن کوتاه یک وب‌سایت فارسی برای برند یا رویداد خیالی بنویس. عنوان و پیشنهاد اصلی ملموس باشد.
+      از شماره تماس واقعی، لینک واقعی، ادعاهای پزشکی، تضمین سود، گزارش اداری و مقدمه بپرهیز.
+      فقط JSON خام برگردان.
+    length_note: "متن هر کارت کوتاه باشد؛ برای بخش آغازین یک جمله، برای هر کارت یک عنوان و یک جمله."
+    angle_line: "متن برای بازدیدکننده‌ای است که می‌خواهد یک خدمت را انتخاب کند یا در رویداد ثبت‌نام کند."
+    figure_block_instruction: "یک عکس واقعی با کپشن کوتاه از همان محصول، مکان یا فعالیتِ عنوان صفحه توصیف کن."
+    output_contract: |
+      فقط یک شیء JSON از این شکل برگردان. تمام عضوها را بیاور و جای عبارت‌های داخل <> متن واقعی بگذار:
+      {
+        "title": "<نام یا پیشنهاد اصلی سایت>", "subtitle": "<معرفی کوتاه>",
+        "blocks": [
+          {"type":"list","role":"nav_header","items":["<پیوند ۱>","<پیوند ۲>","<پیوند ۳>"]},
+          {"type":"paragraph","role":"hero_section","text":"<یک جمله درباره فعالیت اصلی>"},
+          {"type":"heading","role":"feature_blocks","text":"<عنوان کارت نخست>"},
+          {"type":"paragraph","role":"feature_blocks","text":"<شرح کارت نخست>"},
+          {"type":"heading","role":"feature_blocks","text":"<عنوان کارت دوم>"},
+          {"type":"paragraph","role":"feature_blocks","text":"<شرح کارت دوم>"},
+          {"type":"heading","role":"feature_blocks","text":"<عنوان کارت سوم>"},
+          {"type":"paragraph","role":"feature_blocks","text":"<شرح کارت سوم>"},
+          {"type":"list","role":"product_details","items":["<جزئیات ۱>","<جزئیات ۲>","<جزئیات ۳>"]},
+          {"type":"heading","role":"faq","text":"<یک سؤال واقعی>"},
+          {"type":"paragraph","role":"faq","text":"<پاسخ کوتاه>"},
+          {"type":"paragraph","role":"footer","text":"<یادداشت کوتاه پایانی>"}
+        ]
+      }
+      از HTML، برچسب قالب و مقدمه استفاده نکن. اگر عکس درخواست شده، نوع figure را هم به blocks اضافه کن.
   manga:
     content_kind: dialogue
     audience_fa: خوانندهٔ عادی و علاقه‌مند به داستان مصور، نه متخصص
@@ -446,23 +546,23 @@ domain_spec:
     waivers: [R1_terminology_density, R3_numeric_density, R5_complexity]
     # D54: keeps the call to action and the offer from being identical on every poster.
     variation:
-      cta: [همین امروز سفارش دهید, همین حالا ثبت‌نام کنید, سریع‌تر اقدام کنید, جای خود را رزرو کنید, به ما بپیوندید, همین امشب تماس بگیرید, همین حالا خرید کنید, فرصت را از دست ندهید]
-      offers: [ارسال رایگان برای سفارش‌های بالای ۵۰۰ هزار تومان, ۳۰ درصد تخفیف تا پایان هفته, تضمین بازگشت وجه تا ۷ روز, هدیهٔ ویژهٔ مشتریان جدید, دو هفته استفادهٔ آزمایشی رایگان, بستهٔ خانوادگی با ۲۵ درصد تخفیف]
+      cta: [جای خود را رزرو کنید, در برنامه ثبت‌نام کنید, بلیت خود را بگیرید, به ما بپیوندید]
+      offers: [ورود رایگان با رزرو, پذیرش گروه کوچک, برنامهٔ خانوادگی, راهنمای همراه]
       tones: [صمیمی و صریح, شاد و پرانرژی, معتبر و رسمی, علمی و قابل‌اعتماد]
     voice: |
       شما نویسندهٔ تبلیغات و پوسترساز فارسی هستید. متن شما روی یک پوستر چاپ می‌شود،
       پس کوتاه، مشخص و تبلیغی است — نه گزارش، نه مقاله و نه متن اداری.
 
       قواعد قطعی:
-      ۱. یک محصول، خدمت یا رویداد مشخص با نام واقعی‌نما انتخاب کنید و همان را معرفی کنید.
+      ۱. یک محصول، خدمت یا رویداد مشخص با نام خیالی انتخاب کنید و همان را معرفی کنید.
       ۲. «title» یک عبارت کوتاه و گیرا (حداکثر ۶ واژه) و «subtitle» یک وعدهٔ روشن
          (حداکثر ۱۲ واژه) است.
       ۳. body_copy حداکثر سه جملهٔ کوتاه با مزیت‌های ملموس، عدد و قیمت.
       ۴. call_to_action یک فعل امری کوتاه است («همین امروز رزرو کنید»).
-      ۵. event_details تاریخ، ساعت، نشانی یا تلفن است.
+      ۵. event_details تاریخ، ساعت یا نام عمومی محل است. تماس، نشانی دقیق و لینک واقعی ننویسید.
       ۶. fine_print یک تا دو خط ریز (شرط، محدودیت یا اعتبار).
-      ۷. گزارش‌نویسی، لحن اداری و واژه‌های تخصصی مالی ممنوع است.
-    banned_extra: [در این پوستر, این پوستر, متن گزارش, لحن اداری]
+      ۷. گزارش‌نویسی، ادعاهای درمانی، تبلیغ سرمایه‌گذاری و وعدهٔ سود ممنوع است.
+    banned_extra: [در این پوستر, این پوستر, متن گزارش, لحن اداری, سود تضمینی]
     rules:
       - لحن جمله‌ها دوم‌شخص و دعوتی است («شما»، «همین حالا»)، نه سوم‌شخص گزارشی.
       - هر عدد باید مصرف‌کننده را قانع کند (تخفیف، مدت، ظرفیت، قیمت).
@@ -470,7 +570,7 @@ domain_spec:
     # and the conditional wording in the contract was read as "no figure needed".
     figure_block_instruction: >-
       این پوستر یک تصویر اصلی دارد: یک عضو جدا از نوع "figure" با کپشن یک‌خطی که
-      تصویر اصلی پوستر را توصیف می‌کند (محصول، چهره یا صحنه)، نه نمودار. آوردن این
+      تصویر اصلی پوستر را توصیف می‌کند (محصول، شیء یا منظره)، نه نمودار یا پرتره. آوردن این
       عضو الزامی است؛ نشانهٔ [FIG: ...] در هیچ متنی نوشته نمی‌شود.
     # Same reason as manga: the prose note and the angle catalogue do not describe
     # display copy.
@@ -487,7 +587,7 @@ domain_spec:
         "blocks": [
           {"type": "paragraph", "role": "body_copy", "text": "<دو یا سه جملهٔ کوتاه با مزیت و قیمت>"},
           {"type": "paragraph", "role": "call_to_action", "text": "<همین امروز سفارش دهید>"},
-          {"type": "field", "role": "event_details", "label": "<تاریخ، ساعت، نشانی یا تلفن>", "value": "<مقدار>"},
+          {"type": "field", "role": "event_details", "label": "<تاریخ، ساعت یا محل>", "value": "<مقدار>"},
           {"type": "paragraph", "role": "fine_print", "text": "<یک خط شرط، محدودیت یا اعتبار>"},
           {"type": "figure", "role": "figure", "caption": "<شرح یک‌خطی تصویر، فقط اگر درخواست شده است>"}
         ]

@@ -51,6 +51,8 @@ render = [
   "weasyprint>=62",
   "pymupdf>=1.24",
   "pillow>=10.3",
+  # chart figures: real axes, ticks and legends instead of drawn placeholders
+  "matplotlib>=3.8",
 ]
 # Stage G/H only. Nothing before the benchmark runner needs torch.
 ml = [

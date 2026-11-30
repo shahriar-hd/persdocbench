@@ -67,10 +67,14 @@ CAPTURE_NOTE = (
 )
 
 #: Keys every per-image recipe must carry. The renderer builds the recipe here so
-#: this list is the contract; ``validate_recipe`` enforces it on every page.
+#: this list is the contract; ``validate_recipe`` enforces it on every page. ``domain``
+#: is part of it because a figure census by domain is only readable off the artefact if
+#: each recipe states the domain that produced it -- recovering it from the template
+#: would conflate the domains that now share ``text_sample`` (D69/A4).
 RECIPE_KEYS: tuple[str, ...] = (
     "schema_version",
     "unit_id",
+    "domain",
     "condition",
     "page",
     "provenance",
@@ -93,6 +97,7 @@ def capture_method_for(condition: str, mapping: dict[str, str] | None = None) ->
 def build_recipe(
     *,
     unit_id: str,
+    domain: str = "n/v",
     condition: str,
     page: int = 0,
     content_origin: str = "nvidia_generated",
@@ -129,6 +134,7 @@ def build_recipe(
     return {
         "schema_version": schema_version,
         "unit_id": unit_id,
+        "domain": domain,
         "condition": condition,
         "page": page,
         "provenance": {

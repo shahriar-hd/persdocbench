@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 __all__ = [
     "EFFECTS",
@@ -66,6 +66,7 @@ class _State:
     arr: Arr
     dpi: int
     base_dpi: int
+    unit_id: str = ""
 
 
 EffectFn = Callable[[_State, np.random.Generator, dict[str, Any]], dict[str, Any]]
@@ -108,6 +109,23 @@ def _blur(arr: Arr, radius: float) -> Arr:
     return _to_arr(img)
 
 
+def _blur_gray(arr: np.ndarray, radius: float) -> np.ndarray:
+    """Gaussian blur of a single-channel float field (Pillow ``L`` mode).
+
+    ``_blur`` handles the (H, W, 3) page array; a severity field is one channel and
+    cannot go through it, and blurring three identical copies would be three times
+    the work for the same result.
+    """
+    if radius <= 0:
+        return arr
+    flat = np.asarray(arr, dtype=np.float32)
+    lo = float(flat.min())
+    span = float(flat.max()) - lo or 1.0
+    img = Image.fromarray(((flat - lo) / span * 255.0 + 0.5).astype(np.uint8), "L")
+    out = np.asarray(img.filter(ImageFilter.GaussianBlur(radius)), dtype=np.float32)
+    return out / 255.0 * span + lo
+
+
 def _luma(arr: Arr) -> Arr:
     out: Arr = arr @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     return out
@@ -148,6 +166,8 @@ _INT_PARAMS = {
     "period_px",
     "fold_px",
     "patch_count",
+    "layers",
+    "size_px",
 }
 
 
@@ -215,15 +235,222 @@ def eff_ink_bleed(
 def eff_show_through(
     st: _State, rng: np.random.Generator, params: dict[str, Any]
 ) -> dict[str, Any]:
-    """The back of the sheet faintly visible through the paper."""
+    """Transfer faint, horizontally mirrored ink from a different clean page."""
+    back = params.get("back_page")
+    back_id = str(params.get("back_unit_id") or "")
+    if not isinstance(back, Image.Image) or not back_id or back_id == st.unit_id:
+        return {"skipped": "no_distinct_back_page"}
     alpha = float(_param(rng, params, "alpha", [0.03, 0.10]))
     blur_px = float(_param(rng, params, "blur_px", [1.5, 3.5]))
     shift = int(_param(rng, params, "shift_px", [2, 9]))
-    axis = int(rng.integers(0, 2))
-    ghost = _blur(st.arr, blur_px)
-    ghost = np.roll(np.flip(ghost, axis=axis), shift, axis=axis)
-    st.arr = st.arr * (1.0 - alpha) + ghost * alpha
-    return {"alpha": round(alpha, 4), "blur_px": round(blur_px, 3), "shift_px": shift}
+    height, width = st.arr.shape[:2]
+    mirrored = ImageOps.mirror(back.convert("L"))
+    fitted = ImageOps.contain(mirrored, (width, height), method=Image.Resampling.LANCZOS)
+    paper = Image.new("L", (width, height), 255)
+    x = (width - fitted.width) // 2 + shift
+    y = (height - fitted.height) // 2
+    paper.paste(fitted, (x, y))
+    light = (
+        np.asarray(paper.filter(ImageFilter.GaussianBlur(blur_px)), dtype=np.float32)
+        / 255
+    )
+    ghost = np.clip((0.94 - light) / 0.94, 0, 1)
+    st.arr = st.arr * (1.0 - alpha * ghost[:, :, None])
+    return {
+        "alpha": round(alpha, 4),
+        "blur_px": round(blur_px, 3),
+        "shift_px": shift,
+        "axis": "horizontal",
+        "model": "reverse_page_ink_density",
+        "back_unit_id": back_id,
+        "back_image_sha256": params.get("back_image_sha256"),
+        "back_split": params.get("back_split"),
+    }
+
+
+def eff_paper_texture(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Real paper unevenness from a local surface capture, applied as an illumination field.
+
+    The chosen texture is reduced to a coarse grid before it is used, so its own
+    content cannot reach the page; only its macro lighting and colour cast do. The
+    asset identity and licence travel back in the realised parameters.
+    """
+    from . import assets as ast
+
+    strength = float(_param(rng, params, "strength", [0.04, 0.14]))
+    grain = float(_param(rng, params, "grain", [0.004, 0.018]))
+    cast = float(_param(rng, params, "cast", [0.0, 0.03]))
+    unit_id = str(params.get("unit_id") or st.unit_id or "unit")
+    seed = int(params.get("seed") or 0)
+    root = params.get("texture_root")
+    root_arg = str(root) if root else None
+    wanted = params.get("texture")
+    ref = ast.texture_by_id(str(wanted), root=root_arg) if wanted else None
+    texture_source = "configured"
+    if ref is None:
+        ref = ast.pick_texture(unit_id, seed, root=root_arg)
+        texture_source = "drawn"
+    if ref is None:
+        return {"texture": None, "skipped": "texture_pool_empty"}
+    if wanted and texture_source == "drawn":
+        # A pin that is not in the pool would otherwise be a silent substitution.
+        texture_source = f"drawn_not_{wanted}"
+    h, w = st.arr.shape[:2]
+    field = ast.paper_field(ref, h, w)
+    st.arr = st.arr * ((1.0 - strength) + strength * field[:, :, None])
+    if grain > 0:
+        noise = rng.normal(0.0, grain, size=(h, w)).astype(np.float32)
+        noise = _blur_gray(noise, max(0.5, min(h, w) / 900.0))
+        st.arr = st.arr + noise[:, :, None] * st.arr
+    if cast > 0:
+        with Image.open(ref.path) as img:
+            tone = np.asarray(
+                img.convert("RGB").resize((8, 8)), dtype=np.float32
+            ).reshape(-1, 3)
+        mean = tone.mean(axis=0) / 255.0
+        mean = mean - float(mean.mean())
+        st.arr = st.arr + cast * mean[None, None, :] * st.arr
+    st.arr = np.clip(st.arr, 0.0, 1.0)
+    return {
+        "texture": ref.asset_id,
+        "texture_source": texture_source,
+        "licence": ref.licence,
+        "redistribute": ref.redistribute,
+        "model": "coarse_illumination_field",
+        "strength": round(strength, 4),
+        "grain": round(grain, 4),
+        "cast": round(cast, 4),
+    }
+
+
+def eff_background_hue(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    """A second surface's colour cast bleeding into the paper, weighted to the paper.
+
+    The user's note on the review gallery was that a page whose surroundings are the
+    page itself looks flat. This effect takes a *different* capture's tone (never the
+    page's own pixels) and lays it into the light areas, so the sheet picks up the hue
+    of whatever it is lying on. Like :func:`eff_paper_texture` the source is reduced to
+    a coarse grid, so no content travels with the tone.
+    """
+    from . import assets as ast
+
+    strength = float(_param(rng, params, "strength", [0.01, 0.05]))
+    unit_id = str(params.get("unit_id") or st.unit_id or "unit")
+    seed = int(params.get("seed") or 0)
+    root = params.get("texture_root")
+    root_arg = str(root) if root else None
+    wanted = params.get("texture")
+    ref = ast.texture_by_id(str(wanted), root=root_arg) if wanted else None
+    texture_source = "configured"
+    if ref is None:
+        ref = ast.pick_texture(f"{unit_id}|background", seed, root=root_arg)
+        texture_source = "drawn"
+    if ref is None:
+        return {"texture": None, "skipped": "texture_pool_empty"}
+    if wanted and texture_source == "drawn":
+        texture_source = f"drawn_not_{wanted}"
+    h, w = st.arr.shape[:2]
+    field = (ast.paper_field(ref, h, w) - 1.0) * 6.0 + 0.5
+    field = np.clip(_blur_gray(field, min(h, w) / 24.0), 0.0, 1.0)
+    with Image.open(ref.path) as img:
+        tone = np.asarray(img.convert("RGB").resize((8, 8)), dtype=np.float32).reshape(
+            -1, 3
+        )
+    tint = (tone.mean(axis=0) / 255.0).astype(np.float32)
+    paper = (1.0 - st.arr).clip(0.0, 1.0)  # paper weight: bright pixels carry the cast
+    weight = strength * field[:, :, None] * paper
+    st.arr = np.clip(st.arr * (1.0 - weight) + weight * tint[None, None, :], 0.0, 1.0)
+    return {
+        "texture": ref.asset_id,
+        "texture_source": texture_source,
+        "licence": ref.licence,
+        "redistribute": ref.redistribute,
+        "strength": round(strength, 4),
+        "tone_rgb": [round(float(v), 4) for v in tint],
+    }
+
+
+def eff_speckle(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Dust, fibre and toner specks on the sheet: sparse soft blobs, not per-pixel impulse.
+
+    ``salt_pepper`` (unapproved) flips individual pixels; dust is a *speck* with a
+    size and a soft edge, which is why it is a separate effect and not a severity of
+    the impulse one.
+    """
+    density = float(_param(rng, params, "density", [0.00005, 0.0004]))
+    size_px = int(_param(rng, params, "size_px", [1, 3]))
+    darkness = float(_param(rng, params, "darkness", [0.10, 0.35]))
+    bright_share = float(_param(rng, params, "bright_share", [0.10, 0.40]))
+    h, w = st.arr.shape[:2]
+    count = max(1, int(density * h * w))
+    specks: list[list[int]] = []
+    for _ in range(count):
+        cy = int(rng.integers(0, h))
+        cx = int(rng.integers(0, w))
+        r = max(1, int(size_px))
+        y0, y1 = max(0, cy - r), min(h, cy + r + 1)
+        x0, x1 = max(0, cx - r), min(w, cx + r + 1)
+        patch = st.arr[y0:y1, x0:x1]
+        if rng.random() < bright_share:
+            patch[:] = np.clip(patch + float(rng.uniform(0.05, 0.25)), 0.0, 1.0)
+        else:
+            amount = darkness * float(rng.uniform(0.5, 1.0))
+            patch[:] = patch * (1.0 - amount)
+        specks.append([cx, cy, r])
+    return {
+        "density": round(density, 6),
+        "size_px": size_px,
+        "darkness": round(darkness, 4),
+        "bright_share": round(bright_share, 4),
+        "count": count,
+        "sample": specks[:6],
+    }
+
+
+def eff_flashlight(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    """A phone flash on glossy paper: a hot spot, a bright ring, and a dark surround.
+
+    Distinct from ``uneven_illumination`` (a lamp gradient across a scanner bed) and
+    from ``shadow_gradient`` (an occlusion). This is the illuminant itself being in
+    frame: a narrow bright core with a steep falloff, warm-tinted, plus the vignette
+    the falloff leaves behind.
+    """
+    strength = float(_param(rng, params, "strength", [0.10, 0.35]))
+    radius_f = float(_param(rng, params, "radius", [0.18, 0.45]))
+    falloff = float(_param(rng, params, "falloff", [0.6, 1.6]))
+    warmth = float(_param(rng, params, "warmth", [0.0, 0.05]))
+    h, w = st.arr.shape[:2]
+    cy = float(rng.uniform(0.20, 0.80)) * h
+    cx = float(rng.uniform(0.20, 0.80)) * w
+    radius = radius_f * math.hypot(h, w)
+    yy, xx = _grid(h, w)
+    d = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2) / max(radius, 1e-6)
+    hot = np.exp(-(d**falloff)).astype(np.float32)
+    surround = 1.0 - strength * (1.0 - hot)
+    st.arr = st.arr * (1.0 + strength * hot)[:, :, None] * surround[:, :, None]
+    if warmth > 0:
+        st.arr = (
+            st.arr
+            + warmth
+            * hot[:, :, None]
+            * np.array([1.0, 0.72, 0.42], dtype=np.float32)[None, None, :]
+        )
+    st.arr = np.clip(st.arr, 0.0, 1.0)
+    return {
+        "strength": round(strength, 4),
+        "radius_frac": round(radius_f, 4),
+        "falloff": round(falloff, 4),
+        "warmth": round(warmth, 4),
+        "centre": [round(cx / w, 4), round(cy / h, 4)],
+    }
 
 
 def eff_uneven_illumination(
@@ -373,22 +600,59 @@ def eff_page_curl(
 def eff_shadow_gradient(
     st: _State, rng: np.random.Generator, params: dict[str, Any]
 ) -> dict[str, Any]:
-    """A shadow across the sheet — a hand, a book edge, a lamp housing."""
+    """A shadow across the sheet -- a hand, a book edge, a lamp housing.
+
+    A single linear ramp is recognisable as a fake: a real shadow has a penumbra, so
+    the falloff here is a smoothstep with a configurable soft knee, the direction is
+    drawn from a corner as well as a side, and an optional second, weaker layer falls
+    from an uncorrelated direction so the two edges do not look parallel.
+    """
     strength = float(_param(rng, params, "strength", [0.10, 0.34]))
     extent = float(_param(rng, params, "extent", [0.15, 0.50]))
     side = str(_param(rng, params, "side", ["bottom", "left", "right", "top"]))
+    layers = int(_param(rng, params, "layers", [1, 2]))
     h, w = st.arr.shape[:2]
-    axis = np.linspace(0.0, 1.0, h if side in {"top", "bottom"} else w)
-    if side in {"bottom", "right"}:
-        axis = axis[::-1]
-    ramp = np.clip(1.0 - axis / max(extent, 1e-6), 0.0, 1.0)
-    field = np.ones((h, w), dtype=np.float32)
-    if side in {"top", "bottom"}:
-        field *= (1.0 - strength * ramp)[:, None]
+
+    def ramp(axis_len: int, reverse: bool, reach: float) -> np.ndarray:
+        axis = np.linspace(0.0, 1.0, axis_len, dtype=np.float32)
+        if reverse:
+            axis = axis[::-1]
+        t: np.ndarray = np.clip(axis / max(reach, 1e-6), 0.0, 1.0)
+        smooth: np.ndarray = t * t * (3.0 - 2.0 * t)  # smoothstep penumbra
+        out: np.ndarray = 1.0 - smooth
+        return out
+
+    vertical = side in {"top", "bottom"}
+    first = ramp(h if vertical else w, side in {"bottom", "right"}, extent)
+    one_d = 1.0 - strength * first
+    field = (one_d[:, None] if vertical else one_d[None, :]).astype(np.float32)
+    layers_used = 1
+    if layers > 1:
+        side2 = str(
+            rng.choice([s for s in ("bottom", "left", "right", "top") if s != side])
+        )
+        extent2 = min(0.95, extent * float(rng.uniform(1.2, 2.0)))
+        v2 = side2 in {"top", "bottom"}
+        second = ramp(h if v2 else w, side2 in {"bottom", "right"}, extent2)
+        field2 = (
+            (1.0 - strength * 0.45 * second)[:, None]
+            if v2
+            else (1.0 - strength * 0.45 * second)[None, :]
+        )
+        field = field * np.asarray(field2, dtype=np.float32)
+        layers_used = 2
     else:
-        field *= (1.0 - strength * ramp)[None, :]
+        side2 = side
+    field = np.broadcast_to(field, (h, w)).astype(np.float32)
     st.arr = st.arr * field[:, :, None]
-    return {"strength": round(strength, 4), "extent": round(extent, 4), "side": side}
+    return {
+        "strength": round(strength, 4),
+        "extent": round(extent, 4),
+        "side": side,
+        "layers": layers_used,
+        "second_side": side2,
+        "profile": "smoothstep_penumbra",
+    }
 
 
 def eff_moire(
@@ -504,6 +768,10 @@ EFFECTS: dict[str, EffectFn] = {
     "ink_bleed": eff_ink_bleed,
     "show_through": eff_show_through,
     "uneven_illumination": eff_uneven_illumination,
+    "paper_texture": eff_paper_texture,
+    "background_hue": eff_background_hue,
+    "speckle": eff_speckle,
+    "flashlight": eff_flashlight,
     "jpeg": eff_jpeg,
     "mild_blur": eff_mild_blur,
     "gaussian_noise": eff_gaussian_noise,
@@ -546,6 +814,7 @@ def apply_profile(
     *,
     seed: int,
     base_dpi: int | None = None,
+    context: dict[str, Any] | None = None,
 ) -> AugmentResult:
     """Apply one augmentation profile deterministically.
 
@@ -563,7 +832,12 @@ def apply_profile(
     if not isinstance(effects, list):
         raise ValueError(f"profile {name}: effects must be a list")
     dpi = int(base_dpi or read_dpi(image) or 200)
-    st = _State(arr=_to_arr(image), dpi=dpi, base_dpi=int(base_dpi or dpi))
+    st = _State(
+        arr=_to_arr(image),
+        dpi=dpi,
+        base_dpi=int(base_dpi or dpi),
+        unit_id=str((context or {}).get("unit_id") or ""),
+    )
     recorded: list[dict[str, Any]] = []
     seen: dict[str, int] = {}
     for spec in effects:
@@ -587,11 +861,15 @@ def apply_profile(
         params = spec.get("params") or {}
         if not isinstance(params, dict):
             raise ValueError(f"profile {name}: {eff} params must be a mapping")
-        realised = EFFECTS[eff](st, rng, params)
+        # A caller may pass run context (unit id, asset roots, the run seed) that every
+        # effect can read; the profile's own params win, so a config value is never
+        # silently overridden.
+        merged: dict[str, Any] = {**(context or {}), **params}
+        realised = EFFECTS[eff](st, rng, merged)
         recorded.append(
             {
                 "effect": eff,
-                "applied": True,
+                "applied": not bool(realised.get("skipped")),
                 "probability": round(probability, 4),
                 "params": realised,
             }

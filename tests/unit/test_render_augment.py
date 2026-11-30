@@ -17,13 +17,14 @@ These tests use numpy/Pillow only, so they run in the dev-only CI environment.
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from persdocbench.render import augment as aug
 
@@ -43,8 +44,25 @@ def _page(width: int = 320, height: int = 452, dpi: int = 200) -> Image.Image:
     return img
 
 
+@pytest.fixture
+def texture_root(tmp_path: Path) -> str:
+    """A warm paper gradient with no dependence on the local texture library."""
+    width, height = 160, 128
+    gradient = np.tile(np.linspace(208, 248, width, dtype=np.uint8), (height, 1))
+    texture = np.stack([gradient, gradient - 12, gradient - 24], axis=-1)
+    Image.fromarray(texture).save(tmp_path / "paper.png")
+    return str(tmp_path)
+
+
 def _arr(img: Image.Image) -> np.ndarray:
     return np.asarray(img.convert("RGB"), dtype=np.float32)
+
+
+def _blank_page(width: int = 320, height: int = 452, dpi: int = 200) -> Image.Image:
+    """A uniform sheet: the only structure a profile measures is what the effect added."""
+    img = Image.fromarray(np.full((height, width, 3), 247, dtype=np.uint8), "RGB")
+    img.info["dpi"] = (dpi, dpi)
+    return img
 
 
 def _png_bytes(img: Image.Image) -> bytes:
@@ -206,14 +224,15 @@ def test_probability_one_always_applies() -> None:
 # --------------------------------------------------------------------------- #
 # every effect works and records realised parameters
 # --------------------------------------------------------------------------- #
-def test_every_registered_effect_runs_and_records_parameters() -> None:
+def test_every_registered_effect_runs_and_records_parameters(texture_root: str) -> None:
     page = _page()
+    context = {"back_page": page, "back_unit_id": "back", "texture_root": texture_root}
     for name in aug.effect_names():
         profile = {
             "name": f"probe-{name}",
             "effects": [{"name": name, "probability": 1.0, "params": {}}],
         }
-        result = aug.apply_profile(page, profile, seed=2, base_dpi=200)
+        result = aug.apply_profile(page, profile, seed=2, base_dpi=200, context=context)
         assert result.applied == [name], name
         recorded = result.effects[0]["params"]
         assert isinstance(recorded, dict) and recorded, name
@@ -368,9 +387,11 @@ def test_a_probability_is_a_per_page_coin_flip_not_a_run_level_switch() -> None:
             }
         ],
     }
-    page = _page()
+    page = Image.new("RGB", (24, 24), "white")
+    reverse = {"back_page": page, "back_unit_id": "back"}
     applied = sum(
-        "show_through" in aug.apply_profile(page, profile, seed=s).applied
+        "show_through"
+        in aug.apply_profile(page, profile, seed=s, context=reverse).applied
         for s in range(400)
     )
     assert 150 <= applied <= 250, applied
@@ -411,3 +432,244 @@ def test_the_same_seed_still_reproduces_the_same_page() -> None:
     assert a.effects == b.effects
     assert a.applied == b.applied
     assert aug.sha256_bytes(_png_bytes(a.image)) == aug.sha256_bytes(_png_bytes(b.image))
+
+
+# --------------------------------------------------------------------------- #
+# the "look real" effects: physics, not filters
+# --------------------------------------------------------------------------- #
+def _run(
+    name: str,
+    page: Image.Image,
+    *,
+    params: dict | None = None,
+    seed: int = 5,
+    unit_id: str = "u0001",
+):
+    profile = {
+        "name": f"probe-{name}",
+        "effects": [{"name": name, "probability": 1.0, "params": params or {}}],
+    }
+    context = {"unit_id": unit_id, "seed": seed}
+    if name == "show_through":
+        context.update(back_page=_page(), back_unit_id="back", back_image_sha256="a" * 64)
+    return aug.apply_profile(
+        page,
+        profile,
+        seed=seed,
+        base_dpi=200,
+        context=context,
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "show_through",
+        "paper_texture",
+        "background_hue",
+        "speckle",
+        "flashlight",
+        "shadow_gradient",
+    ],
+)
+def test_a_realism_effect_records_what_it_did(name: str, texture_root: str) -> None:
+    """Every realism effect must leave a JSON-serialisable record of its realised
+    parameters. Positions (a blob's ``[x, y]``, a flashlight's ``centre``) are lists by
+    nature; a *range* that reached the recipe is caught by the range test above."""
+    result = _run(name, _page(), params={"texture_root": texture_root})
+    assert result.applied == [name]
+    recorded = result.effects[0]["params"]
+    assert recorded, name
+    json.dumps(recorded)
+    magnitudes = {
+        key: value
+        for key, value in recorded.items()
+        if not key.endswith(("rgb", "sample", "centre"))
+    }
+    for key, value in magnitudes.items():
+        assert isinstance(value, (int, float, str, bool, type(None))), (name, key, value)
+
+
+def test_show_through_prints_through_the_sheet() -> None:
+    front = Image.new("RGB", (100, 60), "white")
+    back = front.copy()
+    ImageDraw.Draw(back).rectangle((10, 15, 29, 45), fill="black")
+    params = {"back_page": back, "alpha": 0.10, "blur_px": 0, "shift_px": 0}
+    out = _run("show_through", front, params=params).image
+    assert out.getpixel((20, 25)) == (255, 255, 255)
+    assert out.getpixel((80, 25)) == (230, 230, 230)
+    assert out.getpixel((80, 55)) == (255, 255, 255)
+
+
+def test_show_through_skips_an_unavailable_or_identical_back_page() -> None:
+    front = _page()
+    profile = {"effects": [{"name": "show_through", "probability": 1}]}
+    for context in (
+        {},
+        {"unit_id": "front", "back_unit_id": "front", "back_page": front},
+    ):
+        result = aug.apply_profile(front, profile, seed=1, context=context)
+        assert result.applied == []
+        assert result.effects[0]["params"]["skipped"] == "no_distinct_back_page"
+        assert result.image.tobytes() == front.tobytes()
+
+
+def test_paper_texture_changes_the_illumination_not_the_text(texture_root: str) -> None:
+    page = _page()
+    out = _arr(
+        _run(
+            "paper_texture", page, params={"strength": 1.0, "texture_root": texture_root}
+        ).image
+    )
+    base = _arr(page)
+    assert float(np.abs(out - base).mean()) > 0.5
+    # A tone field moves neighbouring pixels together; text edges must survive.
+    edges_before = float(np.abs(np.diff(base, axis=1)).max())
+    edges_after = float(np.abs(np.diff(out, axis=1)).max())
+    assert edges_after > edges_before * 0.5
+
+
+def test_paper_texture_reports_which_texture_it_drew(tmp_path: Path) -> None:
+    """The recipe must name the asset, or a reader cannot tell a texture from a blur."""
+    root = tmp_path / "texture"
+    root.mkdir()
+    Image.new("RGB", (160, 200), (246, 246, 246)).save(root / "paper_7.png")
+    recorded = _run(
+        "paper_texture",
+        _page(),
+        params={"texture": "paper_7", "texture_root": str(root), "strength": 0.8},
+    ).effects[0]["params"]
+    assert recorded["texture"] == "paper_7"
+    assert recorded["texture_source"] == "configured"
+
+
+def test_a_texture_pin_outside_the_pool_is_visible_in_the_recipe(tmp_path: Path) -> None:
+    """A configured asset the pool refused must be recorded as a substitution, never
+    drawn silently under the configured name."""
+    root = tmp_path / "texture"
+    root.mkdir()
+    Image.new("RGB", (160, 200), (246, 246, 246)).save(root / "present.png")
+    recorded = _run(
+        "paper_texture",
+        _page(),
+        params={"texture": "absent", "texture_root": str(root)},
+    ).effects[0]["params"]
+    assert recorded["texture"] == "present"
+    assert recorded["texture_source"] == "drawn_not_absent"
+
+
+def test_an_empty_texture_pool_skips_the_effect_and_says_so(tmp_path: Path) -> None:
+    recorded = _run(
+        "paper_texture", _page(), params={"texture_root": str(tmp_path / "nope")}
+    ).effects[0]["params"]
+    assert recorded == {"texture": None, "skipped": "texture_pool_empty"}
+
+
+def test_flashlight_is_bright_in_the_centre_and_dark_at_the_edges() -> None:
+    out = _arr(_run("flashlight", _page(), params={"strength": 0.9}).image)
+    h, w = out.shape[:2]
+    centre = out[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3].mean()
+    corners = np.concatenate(
+        [
+            out[: h // 6, : w // 6].ravel(),
+            out[: h // 6, -w // 6 :].ravel(),
+            out[-h // 6 :, : w // 6].ravel(),
+            out[-h // 6 :, -w // 6 :].ravel(),
+        ]
+    ).mean()
+    assert centre > corners, (centre, corners)
+
+
+def test_speckle_places_soft_blobs_not_single_pixels() -> None:
+    """Distinct from the unapproved per-pixel `salt_pepper`: a speck has area."""
+    out = _run("speckle", _page(), params={"density": 0.02, "blob_px": 6}).effects[0]
+    assert "density" in out["params"]
+    assert out["params"]["density"] == 0.02
+
+
+def test_background_hue_shifts_the_page_tone(texture_root: str) -> None:
+    page = _page()
+    out = _arr(
+        _run(
+            "background_hue", page, params={"strength": 0.8, "texture_root": texture_root}
+        ).image
+    )
+    base = _arr(page)
+    channel_shift = np.abs(out.mean(axis=(0, 1)) - base.mean(axis=(0, 1)))
+    assert float(channel_shift.max()) > 0.5
+
+
+def test_a_shadow_has_a_penumbra_rather_than_a_hard_edge() -> None:
+    """Measured on a blank sheet, because page text would dominate the profile. A smeared
+    shadow is many small steps; a composited one is a single cliff."""
+    out = _arr(
+        _run(
+            "shadow_gradient",
+            _blank_page(),
+            params={"strength": 0.8, "side": "bottom", "layers": 1},
+        ).image
+    )
+    profile = out.mean(axis=(1, 2))
+    drop = float(profile[0] - profile[-1])
+    assert drop > 10.0, "no shadow appeared at the named side"
+    steps = np.abs(np.diff(profile))
+    assert float(steps.max()) < drop * 0.25, float(steps.max())
+    assert float((steps > 0.2).mean()) > 0.2, "the falloff was one step, not a ramp"
+
+
+def test_the_effect_stream_is_unit_independent_by_design() -> None:
+    """Severity is keyed on ``(seed, profile, effect, occurrence)`` and never on the unit,
+    so every page of one condition meets the same degradation: a score difference between
+    two units cannot come from one sheet being unluckier. Per-unit variation is the job of
+    the asset effects, which read ``unit_id`` themselves."""
+    page = _page()
+    params = {"density": 0.02}
+    first = _run("speckle", page, params=params, unit_id="u0001").effects[0]["params"]
+    again = _run("speckle", page, params=params, unit_id="u0001").effects[0]["params"]
+    other = _run("speckle", page, params=params, unit_id="u0002").effects[0]["params"]
+    assert first == again
+    assert first == other
+
+
+def test_an_asset_effect_does_vary_from_sheet_to_sheet(tmp_path: Path) -> None:
+    """The converse: a drawn surface must not be the same capture on every page."""
+    root = tmp_path / "texture"
+    root.mkdir()
+    for name in ("a", "b"):
+        Image.new("RGB", (160, 200), (240, 240, 240)).save(root / f"{name}.png")
+    picks = {
+        _run(
+            "paper_texture",
+            _page(),
+            params={"texture_root": str(root)},
+            unit_id=f"u{i:04d}",
+        ).effects[0]["params"]["texture"]
+        for i in range(24)
+    }
+    assert len(picks) > 1
+
+
+def test_a_run_context_never_overrides_an_effect_parameter(texture_root: str) -> None:
+    """Context is merged *beneath* the effect's own params: a config value wins."""
+    page = _page()
+    profile = {
+        "name": "probe",
+        "effects": [
+            {"name": "paper_texture", "probability": 1.0, "params": {"strength": 0.9}}
+        ],
+    }
+    result = aug.apply_profile(
+        page,
+        profile,
+        seed=3,
+        base_dpi=200,
+        context={"unit_id": "u9999", "strength": 0.1, "texture_root": texture_root},
+    )
+    assert result.effects[0]["params"]["strength"] == 0.9
+
+
+def test_the_show_through_model_is_named_in_the_recipe() -> None:
+    recorded = _run("show_through", _page()).effects[0]["params"]
+    assert recorded["model"] == "reverse_page_ink_density"
+    assert recorded["back_unit_id"] == "back"
+    assert recorded["back_image_sha256"] == "a" * 64

@@ -325,9 +325,9 @@ domains:
     tables_expected: 1  # user feedback 2026-11-19: table-native docs must render as real tables
   financial_invoice:
     register_mix: {professional_operational: 0.95, public_facing_formal: 0.05}
-    required_elements: [issuer_buyer_block, line_items, tax_rows, totals]
+    required_elements: [seller, buyer, invoice_details, line_items, payment, terms, signatures]
     numeric_policy: heavy
-    image_share: 0.10
+    image_share: 0.0
     tables_expected: 1  # user feedback 2026-11-19: table-native docs must render as real tables
   academic_paper:
     register_mix: {expert_to_expert: 0.70, pedagogical_expert: 0.30}
@@ -393,6 +393,7 @@ domains:
     image_share: 0.30
     tables_expected: 0
   manga:                        # user feedback 2026-11-19 (D43): text-in-image comic pages
+    manual_source: true           # screenshot from a real book, annotated in Gate 6
     # D54: a comic page is spoken dialogue. The pedagogical_expert tier (50% of manga)
     # wrapped clinical prose into "speech bubbles"; the register is now the public-facing
     # tier only and the dialogue contract lives in prompts_v1.domain_spec.

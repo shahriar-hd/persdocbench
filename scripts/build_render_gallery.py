@@ -210,6 +210,10 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
             f" ({escape(row['font_role'])}) · {row['font_pt']}pt · fit attempts"
             f" {row['fit_attempts']} · figure slots {row['figure_slots']}</div>"
         )
+        if row.get("html"):
+            out.append(
+                f"<p class='cap'><a href='{escape(row['html'])}'>HTML source</a></p>"
+            )
         out.append("<div class='imgs'>")
         for recipe in row["recipes"]:
             src = f"pages/{recipe['condition']}/{row['unit_id']}_p0.png"

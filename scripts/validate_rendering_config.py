@@ -31,10 +31,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import yaml  # noqa: E402
 
+from persdocbench.render import assets as ast  # noqa: E402
 from persdocbench.render import augment as aug  # noqa: E402
 from persdocbench.render import figures as figs  # noqa: E402
+from persdocbench.render import fit  # noqa: E402
 from persdocbench.render import fonts as fnt  # noqa: E402
+from persdocbench.render import real_images as real_imgs  # noqa: E402
 from persdocbench.render import recipe as rc  # noqa: E402
+from persdocbench.render import style as sty  # noqa: E402
 from persdocbench.render import templates as tpl  # noqa: E402
 
 CONFIG = ROOT / "configs/content/rendering_v1.yaml"
@@ -83,6 +87,7 @@ def main() -> int:
     fixed = cfg.get("fixed") or {}
     proposed = cfg.get("proposed") or {}
     profiles = proposed.get("profiles") or {}
+    amendments = cfg.get("amendments") or []
 
     print(f"\n{CONFIG.relative_to(ROOT)}")
     status = str(cfg.get("status"))
@@ -119,7 +124,16 @@ def main() -> int:
     rep.check(8.0 <= fmin < fmax <= 14.0, f"font_pt band is sane ({fmin}-{fmax} pt)")
     mmin, mmax = _band(fixed.get("margins_cm"))
     rep.check(0.5 <= mmin <= mmax <= 3.0, f"margins_cm band is sane ({mmin}-{mmax} cm)")
-    ladder = [tuple(_band(r)) for r in (fixed.get("fit_ladder") or [])]
+    # The ladder carries a third value now (the figure scale), and it is *code*: the ladder
+    # the renderer walks is persdocbench.render.fit.FIT_LADDER. Comparing the two is the
+    # point -- A2 existed because a value the script used and a value the config declared
+    # were never checked against each other.
+    declared = [tuple(float(v) for v in r) for r in (fixed.get("fit_ladder") or [])]
+    ladder = [(r[0], r[1]) for r in declared]
+    rep.check(
+        declared == [tuple(r) for r in fit.FIT_LADDER],
+        "declared fit ladder equals persdocbench.render.fit.FIT_LADDER",
+    )
     rep.check(2 <= len(ladder) <= 8, f"fit ladder is bounded ({len(ladder)} rungs)")
     rep.check(
         all(fmin <= pt <= fmax and mmin <= m <= mmax for pt, m in ladder),
@@ -130,6 +144,26 @@ def main() -> int:
         if ladder
         else True,
         "fit ladder shrinks the font monotonically",
+    )
+    scales = [r[2] for r in declared]
+    rep.check(
+        all(fit.MIN_FIGURE_SCALE <= s <= 1.2 for s in scales) if scales else True,
+        f"every fit rung keeps the figure above {fit.MIN_FIGURE_SCALE} and at most 1.2x",
+    )
+    rep.check(
+        all(scales[i] >= scales[i + 1] for i in range(len(scales) - 1))
+        if scales
+        else True,
+        "fit ladder never enlarges the figure as the page tightens",
+    )
+    rep.check(
+        set(shares) <= set(fit.PAGE_PROMOTION),
+        "every declared page size has a promotion target",
+    )
+    rep.check(
+        fit.PAGE_PROMOTION.get("A4_portrait") == "A3_portrait"
+        and fit.PAGE_PROMOTION.get("A3_portrait") == "A3_portrait",
+        "promotion stops at A3 and never leaves the matrix",
     )
     rep.check(
         fixed.get("one_page_per_document") is True, "one_page_per_document is true (D45)"
@@ -270,6 +304,23 @@ def main() -> int:
     rep.check(
         0.0 < fa_min < fa_max < 1.0, f"figure area share is plausible ({fa_min}-{fa_max})"
     )
+    rep.check(
+        props.get("inline_figure_width_pct") == tpl.INLINE_FIGURE_WIDTH_PERCENT,
+        "the inline figure width cap matches the stylesheet",
+    )
+    document_formats = proposed.get("document_formats") or {}
+    for name, document in document_formats.items():
+        sizes = document.get("size_choices_px") or []
+        rep.check(
+            name in tpl.TEMPLATES
+            and bool(sizes)
+            and all(
+                len(size) == 2 and all(isinstance(x, int) and x > 0 for x in size)
+                for size in sizes
+            )
+            and 0 < document.get("margin_scale", 0) <= 1,
+            f"{name}: valid custom canvases and margin scale",
+        )
     tr_min, tr_max = _band(props.get("table_row_range") or {})
     rep.check(
         2 <= tr_min < tr_max <= 40, f"table row range is plausible ({tr_min}-{tr_max})"
@@ -291,6 +342,86 @@ def main() -> int:
         set(proposed.get("figures", {}).get("real_sourcing", {}))
         >= {"source", "licence_recorded_per_image"},
         "real-image sourcing records a licence per image (D40)",
+    )
+
+    print("\nmanual sourcing and real photographs")
+    figures_kind = dict(proposed.get("figures", {}).get("kind_by_domain") or {})
+    manual = {
+        name for name, spec in register["domains"].items() if spec.get("manual_source")
+    }
+    rep.check(
+        manual == {"manga"} and proposed["templates"].get("manga") == "text_sample",
+        "comic pages are manual-source; the old template name resolves historical recipes",
+    )
+    rep.check(
+        {d for d, kind in figures_kind.items() if kind == figs.NONE_KIND}
+        == figs.NO_FIGURE_DOMAIN
+        and all(not figs.DOMAIN_FIGURE_POOL[d] for d in figs.NO_FIGURE_DOMAIN),
+        "poster and website slots require a sourced image and comic artwork is manual",
+    )
+    real = proposed.get("real_images") or {}
+    rep.check(
+        str(real.get("source")) == "wikimedia_commons",
+        "real images come from a source whose licences can be read (wikimedia_commons)",
+    )
+    rep.check(
+        bool(real.get("licence_recorded_per_image")),
+        "a licence is recorded for each real image, not for the collection",
+    )
+    rep.check(
+        set(real.get("never") or []) >= set(real_imgs.FORBIDDEN_SUBJECTS),
+        f"the forbidden subjects cover {sorted(real_imgs.FORBIDDEN_SUBJECTS)}",
+    )
+    rep.check(
+        str(real.get("aspect_ratio_policy")) == real_imgs.ASPECT_POLICY,
+        f"a real image is fitted `{real_imgs.ASPECT_POLICY}`: never cropped to a slot",
+    )
+    sourcing = proposed.get("figures", {}).get("real_sourcing") or {}
+    rep.check(
+        str(sourcing.get("aspect_ratio_policy")) == real_imgs.ASPECT_POLICY,
+        "the figure real-sourcing policy matches the module",
+    )
+    rep.check(
+        set(sourcing.get("licence_allowlist") or []) == set(real_imgs.ALLOWED_LICENCES),
+        f"the declared licence allow-list is the enforced one ({len(real_imgs.ALLOWED_LICENCES)} tokens)",
+    )
+    rep.check(
+        not (sourcing.get("pending") or []),
+        "no real-image work item is still pending",
+    )
+    rep.check(
+        Path(str(sourcing.get("manifest") or "")).exists(),
+        f"the fetch-and-attribute script exists ({sourcing.get('manifest')})",
+    )
+    rep.check(
+        Path(
+            str(real.get("queries") or "configs/content/real_image_queries_v1.yaml")
+        ).exists(),
+        "the discovery queries file exists",
+    )
+    # D67: the human gate. Its tool must exist, the decision must be attributable, and
+    # there must be no bulk-clearing path -- a flag that clears a directory at once is
+    # the same as having no gate.
+    curation = real.get("curation") or {}
+    rep.check(
+        Path(str(curation.get("tool") or "")).is_file(),
+        f"the review tool exists ({curation.get('tool')})",
+    )
+    rep.check(
+        {"approved_by", "approved_on"} <= set(curation.get("approval_requires") or []),
+        "a clearance must name a person and a date (approved_by, approved_on)",
+    )
+    rep.check(
+        bool(curation.get("per_image_decision")),
+        "clearance is decided per image, not per collection",
+    )
+    rep.check(
+        curation.get("bulk_approval") is False,
+        "there is no bulk-approval path (no --approve-all)",
+    )
+    rep.check(
+        str(curation.get("release_flag") or "") == "--require-approved",
+        "the renderer's release flag is named in the config",
     )
 
     # ---- register agreement ---------------------------------------------- #
@@ -424,6 +555,64 @@ def main() -> int:
     ]
     rep.check(len(always) >= 2, f"P1a has always-on baseline effects ({always})")
 
+    # ---- page-style variation, signatures, assets ------------------------ #
+    print("\npage-style variation, signatures, assets")
+    variation = proposed.get("variation") or {}
+    rep.check(bool(variation), "a per-page variation block exists")
+    rep.check(
+        int(variation.get("layout_variants", 0)) >= 1,
+        f"layout_variants is at least 1 ({variation.get('layout_variants')})",
+    )
+    for key in ("two_column_share", "italic_share", "border_share"):
+        value = float(variation.get(key, -1))
+        rep.check(0.0 <= value <= 1.0, f"variation.{key} is a share ({value})")
+    fig_lo = float(variation.get("figure_scale_min", 0))
+    fig_hi = float(variation.get("figure_scale_max", 0))
+    rep.check(
+        0.5 <= fig_lo <= fig_hi <= 1.5,
+        f"drawn figure scale band is sane ({fig_lo}-{fig_hi})",
+    )
+    rep.check(
+        [str(c) for c in (variation.get("inks") or [])] == list(sty.INK_COLOURS),
+        "declared inks equal persdocbench.render.style.INK_COLOURS",
+    )
+    sig = proposed.get("signatures") or {}
+    rep.check(
+        set(sig.get("domains") or []) <= set(tpl.DOMAIN_TEMPLATE),
+        "every signed domain is a domain the renderer knows",
+    )
+    sig_share = float(sig.get("share", 0))
+    rep.check(0.0 < sig_share <= 1.0, f"signature share is a share ({sig_share})")
+    width_frac = [float(v) for v in (sig.get("width_frac") or [])]
+    rep.check(
+        len(width_frac) == 2 and 0.02 <= width_frac[0] < width_frac[1] <= 0.6,
+        f"signature width fraction is a bounded band ({width_frac})",
+    )
+    assets = proposed.get("assets") or {}
+    roots = assets.get("roots") or {}
+    rep.check(
+        set(roots) == {"texture", "signature", "logos"},
+        f"asset roots declared ({sorted(roots)})",
+    )
+    rep.check(
+        assets.get("logos_used") is False,
+        "real brand logos are not used (see real_images.never)",
+    )
+    rep.check(
+        float(assets.get("texture_max_dark_share", 1.0)) == float(ast.MAX_DARK_SHARE),
+        f"texture dark-share cap equals ast.MAX_DARK_SHARE ({ast.MAX_DARK_SHARE})",
+    )
+    rep.check(
+        set(assets.get("usage") or {}) == {"texture", "signature"},
+        f"each asset kind declares its use ({sorted(assets.get('usage') or {})})",
+    )
+    summary = ast.licence_summary()
+    print(
+        f"  asset pools on this host: texture="
+        f"{summary['texture']['count']} signature={summary['signature']['count']} "
+        f"(writers={summary['signature']['writers']}) logos=not used"
+    )
+
     # ---- benchmark contract ---------------------------------------------- #
     print("\nbenchmark contract")
     tokens = _benchmark_tokens(bench)
@@ -476,6 +665,27 @@ def main() -> int:
     rep.check(
         bool(phys.get("pending")), f"P2 open items are listed ({phys.get('pending')})"
     )
+
+    # An amendment that points at a report which does not exist is a promise, not a
+    # record: the claim and the document that carries its evidence must travel together.
+    for amend in amendments:
+        report = str(amend.get("report") or "")
+        rep.check(bool(report), f"amendment {amend.get('id')} names its report")
+        rep.check(
+            (ROOT / report).is_file(),
+            f"amendment {amend.get('id')} report exists ({report})",
+        )
+        decisions = amend.get("decisions") or (
+            [amend["decision"]] if amend.get("decision") else []
+        )
+        rep.check(
+            bool(decisions),
+            f"amendment {amend.get('id')} names the decision row(s) it implements",
+        )
+        rep.check(
+            all(str(d).strip() for d in decisions),
+            f"amendment {amend.get('id')} decision rows are named ({decisions})",
+        )
 
     print()
     if rep.errors:

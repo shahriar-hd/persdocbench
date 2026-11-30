@@ -143,6 +143,7 @@ class Dispatcher:
         on_ok: Callable[[Request, Response, GateReport], None] | None = None,
         on_reject: Callable[[Request, Response, GateReport], None] | None = None,
         decode: Callable[[str, Request], tuple[str, dict[str, Any] | None]] | None = None,
+        check_payload: Callable[[dict[str, Any], Request], list[str]] | None = None,
     ) -> None:
         self.transport = transport
         self.ledger = ledger
@@ -162,6 +163,7 @@ class Dispatcher:
         self.on_ok = on_ok
         self.on_reject = on_reject
         self.decode = decode
+        self.check_payload = check_payload
         # A 403 whose text is ambiguous between "key revoked" and "model not
         # entitled" cannot be decided from one response. Track which models each
         # key has failed on that way, and which models *some* key has served, so
@@ -293,6 +295,11 @@ class Dispatcher:
                 # domains with different floors.
                 min_words=int(str(req.meta.get("min_words") or 40)),
             )
+            if self.check_payload is not None and payload is not None:
+                problems = self.check_payload(payload, req)
+                if problems:
+                    report.verdict = "reject"
+                    report.reasons.extend(problems)
             self.stats.tokens += int((resp.usage or {}).get("total_tokens", 0))
             if report.verdict == "reject":
                 self.stats.rejected += 1

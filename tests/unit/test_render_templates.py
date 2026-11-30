@@ -372,3 +372,269 @@ def test_the_declared_layout_families_are_the_benchmark_ones(repo_root: Path) ->
     )
     declared = {str(f["id"]) for f in bench["layout_families"]}
     assert set(tpl.LAYOUT_FAMILIES) == declared
+
+
+# --------------------------------------------------------------------------- #
+# page geometry (A2)
+# --------------------------------------------------------------------------- #
+
+
+def test_page_setup_translates_the_matrix_key_to_css() -> None:
+    assert tpl.page_setup("A5_portrait") == ("A5", "portrait")
+    assert tpl.page_setup("A4_landscape") == ("A4", "landscape")
+    assert tpl.page_setup("A3") == ("A3", "portrait")
+
+
+def test_a_matrix_page_key_never_reaches_the_css_verbatim() -> None:
+    """The A2 defect: `size: A3_portrait portrait` is invalid, so WeasyPrint kept A4."""
+    for page in ("A3_portrait", "A5_portrait", "A4_landscape", "A6_portrait"):
+        css = tpl.page_css(size=page)
+        assert f"size: {page} " not in css
+        assert f"size: {tpl.page_setup(page)[0]} {tpl.page_setup(page)[1]}" in css
+
+
+def test_page_dimensions_follow_the_orientation() -> None:
+    w, h = tpl.page_dimensions_pt("A4_portrait")
+    assert (w, h) == tpl.PAGE_SIZES_PT["A4"]
+    lw, lh = tpl.page_dimensions_pt("A4_landscape")
+    assert (lw, lh) == (h, w)
+    a3 = tpl.page_dimensions_pt("A3_portrait")
+    assert a3[0] > w and a3[1] > h
+    a5 = tpl.page_dimensions_pt("A5_portrait")
+    assert a5[0] < w and a5[1] < h
+
+
+def test_an_unknown_page_key_falls_back_to_a4_rather_than_crashing() -> None:
+    assert tpl.page_dimensions_pt("B5_quarto") == tpl.PAGE_SIZES_PT["A4"]
+
+
+# --------------------------------------------------------------------------- #
+# per-block ids (the Gate-5 prerequisite)
+# --------------------------------------------------------------------------- #
+
+
+def test_block_ids_are_opt_in() -> None:
+    html, _ = tpl.render_blocks(blocks=[_para()])
+    assert " id=" not in html
+
+
+def test_block_ids_are_emitted_in_document_order() -> None:
+    blocks = [
+        {"type": "heading", "role": "تیتر", "text": "یک"},
+        {"type": "paragraph", "role": "متن بدنه", "text": "دو"},
+        {"type": "paragraph", "role": "متن بدنه", "text": "سه"},
+    ]
+    html, counts = tpl.render_blocks(blocks=blocks, block_ids=True)
+    ids = re.findall(r"id=\"(b\d+)\"", html)
+    assert ids == ["b0", "b1", "b2"]
+    assert counts["block_ids"] == 3
+
+
+def test_a_block_id_does_not_add_a_wrapper_element() -> None:
+    """The id goes on the existing tag, so the layout tree Gate 5 records is unchanged."""
+    plain, _ = tpl.render_blocks(blocks=[_para()])
+    tagged, _ = tpl.render_blocks(blocks=[_para()], block_ids=True)
+    assert plain.replace(' id="b0"', "") == tagged.replace(' id="b0"', "")
+
+
+def test_a_block_id_survives_a_persian_attribute_value() -> None:
+    """The id is injected after the tag name, so a Persian class cannot break it."""
+    body, _ = tpl.render_blocks(
+        blocks=[{"type": "paragraph", "role": "متن بدنه", "text": "متن"}], block_ids=True
+    )
+    assert re.search(r"<p id=\"b0\" class=\"[^\"]+\">", body)
+
+
+def test_the_table_and_figure_slots_are_identifiable() -> None:
+    blocks = [
+        {
+            "type": "table",
+            "role": "جدول",
+            "header": ["الف", "ب"],
+            "rows": [["۱", "۲"]],
+        },
+    ]
+    html, _ = tpl.render_blocks(blocks=blocks, block_ids=True)
+    assert 'id="b0"' in html
+    assert "<table" in html
+
+
+# --------------------------------------------------------------------------- #
+# the style axis reaching the CSS
+# --------------------------------------------------------------------------- #
+
+
+def test_two_columns_are_declared_on_the_element_that_wraps_the_page() -> None:
+    css = tpl.page_css(template="letter", style={"columns": 2})
+    assert "column-count: 2" in css
+    assert ".doc-body" not in css, "dead CSS: nothing in the markup carries that class"
+
+
+def test_a_single_column_page_emits_no_column_rule() -> None:
+    assert "column-count" not in tpl.page_css(template="letter", style={"columns": 1})
+
+
+def test_the_drawn_style_reaches_weight_italic_and_colour() -> None:
+    css = tpl.page_css(
+        style={"font_weight": 600, "font_style": "italic", "colour": "#12243a"}
+    )
+    assert "font-weight: 600" in css
+    assert "font-style: italic" in css
+    assert "#12243a" in css
+
+
+def test_the_page_border_css_is_appended_when_the_style_carries_one() -> None:
+    css = tpl.page_css(style={"border_css": "body { border: 0.6pt solid #111111; }"})
+    assert "border: 0.6pt solid #111111" in css
+    assert "body { border:" not in tpl.page_css(template="letter")
+
+
+# --------------------------------------------------------------------------- #
+# the figure height bound (weasyprint asserts on an unplaceable figure)
+# --------------------------------------------------------------------------- #
+
+
+def test_the_content_height_moves_with_the_sheet_and_the_margin() -> None:
+    a4 = tpl.content_height_pt("A4_portrait", 1.8)
+    a3 = tpl.content_height_pt("A3_portrait", 1.8)
+    a5 = tpl.content_height_pt("A5_portrait", 1.8)
+    assert a3 > a4 > a5
+    assert tpl.content_height_pt("A4_portrait", 2.2) < a4
+    # landscape turns the sheet over, so its content height is the short side
+    land = tpl.content_height_pt("A4_landscape", 1.8)
+    short_side = tpl.PAGE_SIZES_PT["A4"][0]
+    assert land == pytest.approx(short_side - 2 * 1.8 / 2.54 * 72.0)
+    assert land < a4
+
+
+def test_the_figure_bound_stays_under_half_the_content_height() -> None:
+    """Measured 2026-11-25: above ~0.43 of the content height weasyprint aborts the page."""
+    for page in ("A4_portrait", "A4_landscape", "A3_portrait", "A5_portrait"):
+        cap = tpl.figure_max_height_pt(page, 1.8)
+        assert cap < 0.5 * tpl.content_height_pt(page, 1.8)
+        assert cap == round(
+            tpl.FIGURE_MAX_CONTENT_SHARE * tpl.content_height_pt(page, 1.8), 1
+        )
+
+
+def test_every_page_css_carries_the_figure_bound() -> None:
+    css = tpl.page_css(size="A4_landscape", margin_cm=1.8, style={"columns": 2})
+    expected = tpl.figure_max_height_pt("A4_landscape", 1.8)
+    assert f".figure img, .signature-img img {{ max-height: {expected}pt; }}" in css
+
+
+def test_inline_figures_are_bounded_in_both_dimensions() -> None:
+    css = tpl.page_css(size="A4_portrait")
+    assert ".figure img { width: auto; height: auto; }" in css
+    assert ".figure img { max-width: 40%; }" in css
+    assert ".figure img, .signature-img img { max-height:" in css
+
+
+# --------------------------------------------------------------------------- #
+# signature furniture
+# --------------------------------------------------------------------------- #
+
+
+def test_a_signature_is_an_image_and_never_page_text() -> None:
+    html = tpl.signature_html("assets/u1/signature.png", width_pct=22.0)
+    assert "<img" in html
+    assert "assets/u1/signature.png" in html
+    assert "width:22.0%" in html
+    assert 'alt=""' in html
+
+
+def test_a_signature_carries_no_gt_role_class() -> None:
+    """A signature is furniture: it must not be mistaken for a block the annotator marks."""
+    html = tpl.signature_html("assets/u1/signature.png")
+    for role in tpl.ROLE_CLASS.values():
+        assert f'class="{role}"' not in html
+
+
+# --------------------------------------------------------------------------- #
+# D69/A4: poster and manga are text samples, not impersonated page furniture
+# --------------------------------------------------------------------------- #
+def test_posters_use_the_display_layout_and_historical_comic_recipes_resolve() -> None:
+    assert tpl.template_for("poster") == "poster_display"
+    assert tpl.layout_family("poster_display") == "poster_layout"
+    assert tpl.template_for("manga") == "text_sample"
+
+
+def test_the_comic_panel_template_is_unreachable() -> None:
+    assert "manga_panels" not in tpl.DOMAIN_TEMPLATE.values()
+
+
+def test_no_layout_family_is_projected_for_the_withdrawn_templates() -> None:
+    """The family census must read 0 for poster_layout/manga_page once nothing maps to
+    them; the Gate-2 family names stay declared so an old recipe still resolves."""
+    assert tpl.layout_family("text_sample") != "poster_layout"
+    assert tpl.layout_family("text_sample") != "manga_page"
+    assert "poster_layout" in tpl.LAYOUT_FAMILIES
+    assert "manga_page" in tpl.LAYOUT_FAMILIES
+
+
+def test_the_text_sample_css_has_no_display_furniture() -> None:
+    css = tpl.TEMPLATES["text_sample"]
+    for furniture in (".panel", ".cta", ".frame", ".sfx", "rotate(", "flex"):
+        assert furniture not in css, furniture
+    # A rounded bubble is comic furniture; the reset may appear, a positive radius may not.
+    assert "border-radius: 0" in css
+    assert not re.search(r"border-radius:\s*(?!0\b)[\w.]+", css)
+
+
+#: The only two templates allowed to inject generated characters, and why: a clause
+#: number and a step number are *structural* and are in the layout tree, so the per-block
+#: ground truth (D64) carries them too. Any other template adding ``content`` would put
+#: a character on the page that no block produced.
+_COUNTER_TEMPLATES = {"contract_clauses", "manual_steps"}
+
+
+def test_only_the_declared_counters_inject_characters_into_a_page() -> None:
+    for name, css in tpl.TEMPLATES.items():
+        # `justify-content:` is not a `content` declaration; match the property boundary.
+        injected = bool(re.search(r"(?<![\w-])content\s*:", css))
+        if name in _COUNTER_TEMPLATES:
+            assert "content: counter(" in css, name
+            assert "counter-increment" in css, name  # the number it prints is bound
+        else:
+            assert not injected, f"{name} injects generated text with no block behind it"
+
+
+def test_the_text_sample_template_injects_nothing() -> None:
+    """Poster and manga text samples must carry exactly their block characters: no
+    counter, no bullet, no em dash added by the stylesheet."""
+    assert not re.search(r"(?<![\w-])content\s*:", tpl.TEMPLATES["text_sample"])
+
+
+def test_a_text_sample_page_carries_its_blocks_and_no_role_text() -> None:
+    blocks = [
+        {"type": "title", "role": "تیتر پوستر", "text": "پوستر نمونه"},
+        {"type": "dialogue", "role": "دیالوگ", "text": "سلام."},
+    ]
+    body, counts = tpl.render_blocks(blocks)
+    page = _visible_text(body)
+    assert "پوستر نمونه" in page
+    assert "سلام." in page
+    assert "تیتر پوستر" not in page
+    assert "دیالوگ" not in page
+    assert counts["title"] == 1 and counts["dialogue"] == 1
+
+
+def test_a_text_sample_figure_slot_collapses_rather_than_faking_a_frame() -> None:
+    """With no sourced image the slot is an empty box; the template's CSS gives it no
+    height and no border, so no invented frame reaches the page."""
+    body, counts = tpl.render_blocks(
+        [{"type": "figure", "role": "تصویر", "caption": "زیرنویس"}]
+    )
+    assert 'class="figbox"' in body
+    assert "زیرنویس" in body
+    assert counts["figure"] == 1
+    assert "height: 0" in tpl.TEMPLATES["text_sample"]
+
+
+def test_the_register_reserves_comics_for_manual_sourcing(repo_root: Path) -> None:
+    register = yaml.safe_load(
+        (repo_root / "configs/content/register_v1.yaml").read_text(encoding="utf-8")
+    )
+    assert {
+        d for d, spec in register["domains"].items() if spec.get("manual_source")
+    } == {"manga"}
