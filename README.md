@@ -89,6 +89,81 @@ Every produced artifact also carries a run manifest: code commit, config hash, s
 model revision, inference condition and input checksums. No result is reportable
 without it.
 
+## NVIDIA generation and image retrieval
+
+Install the content extra with `uv sync --python 3.12 --extra content` and inject
+`NVIDIA_API_KEY` on the machine making the requests. Use the same checkout, seed
+and plan options when previewing locally and generating on a server.
+
+```sh
+# Laptop. Show a sample prompt and save the plan without making API requests.
+uv run scripts/generate_content.py --count 12 --domain educational --seed 40 \
+  --figure-rate 0.6 --out data/interim/gen/prompt-preview --dry-run
+
+# Server. Run the same plan in a detached process and keep the JSONL on disk.
+uv run scripts/contentd.py start --units 12 --domain educational --seed 40 \
+  --figure-rate 0.6 --workers 1 --concurrency 4
+uv run scripts/contentd.py status
+```
+
+Accepted JSONL includes `title` and `title_en`, ordered content blocks, and
+Persian `questions` grounded in visible block IDs. Figure blocks carry their kind,
+placement, English search description, and optional printed caption. Chart data,
+diagram nodes and edges, and equation LaTeX travel with their blocks. Questions
+carry `machine_proposed` status pending human review. The run directory contains
+worker shards, the request ledger and rejects. Use
+`scripts/probe_nvidia_models.py --help` for a small model probe from your laptop.
+
+For a local image pilot, pass `--rows sample.jsonl --limit 8` to
+`scripts/fetch_viquae.py`. Each JSONL line contains `split` and `row` from the
+pinned ViQuAE release. Use `--all` for the full licensed-image pass on the server.
+The fetcher filters Commons files by documented reuse licence and stores the
+source row ID, description and hash beside each bitmap.
+
+```sh
+# Server. Acquire, index and rank licensed photo candidates.
+uv run scripts/fetch_viquae.py --all --out data/interim/real_images/viquae
+uv run scripts/index_real_images.py build \
+  --manifest data/interim/real_images/viquae --out data/interim/real_images/viquae/index.npz
+uv run scripts/index_real_images.py match \
+  --index data/interim/real_images/viquae/index.npz \
+  --run data/interim/gen/YOUR_RUN --out data/interim/real_images/viquae/matches.json
+```
+
+Render with `scripts/render_pages.py --real-images data/interim/real_images/viquae`
+and `--image-matches data/interim/real_images/viquae/matches.json`. The renderer
+uses the cached rankings, reserves each source image once across the run and
+records actual figure coverage in `manifest.json`. Use `--require-approved` to
+limit an approved corpus run to images cleared by a curator. [ViQuAE dataset](https://huggingface.co/datasets/PaulLerner/viquae_dataset/tree/779bec48cd16da60a0f217c39cb6b57f16cbc06b)
+
+## Training corpus preparation
+
+`--profile training` plans 250,000 distinct source pages by default, with
+training-specific IDs and additional document types. Use `--count` to set the
+size of a pilot and `--dry-run` to inspect the request plan locally. Start the
+server job with `contentd.py start --profile training --units N` using the same
+seed and configuration. `--max-hours` controls the supervisor's time budget.
+The target counts planned source pages. The accepted count depends on the
+endpoint and content gates. The profile takes task coverage from KITAB-Bench.
+[KITAB-Bench, arXiv:2502.14949v2](https://arxiv.org/abs/2502.14949v2)
+
+Use `render_pages.py --jobs 4 --draft-labels` with the source run and output path.
+Select the conditions needed for the corpus with `--conditions`. The renderer
+writes `draft-labels.jsonl` with image paths, visible Markdown, block geometry in
+PDF points and draft questions. `scripts/build_render_gallery.py --render YOUR_RENDER`
+shows the page images, questions, answers and evidence. To request longer prose
+after fit review, repeat the generation plan with `--expand-from
+YOUR_RENDER/needs-more-text.jsonl` and a new generation output directory. Review
+the accepted replacement records before merging them into the source run.
+
+For OCR instruction tuning, use the image and exact transcription or Markdown
+as an image-to-text example. For VQA, use the image and a focused question as
+input and the reviewed answer as the target. Choose the base model before
+converting these records to its processor and chat format. Split by source
+document, template and writer before augmenting, and retain raw Persian and
+normalized targets for evaluation. Training and benchmark test manifests must
+be disjoint, including all image variants and near-duplicates.
+
 ## Roadmap
 
 | Gate | Stage | Output |

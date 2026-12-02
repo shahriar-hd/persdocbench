@@ -82,8 +82,10 @@ json_instruction: |
   ساختار:
   {
     "title": "<عنوان سند>",
+    "title_en": "<English translation of the Persian title>",
     "subtitle": "<زیرعنوان، اگر بخش‌های خواسته‌شده زیرعنوان دارند>",
-    "blocks": [ ... ]
+    "blocks": [ ... ],
+    "questions": [{"question": "<پرسش فارسی؟>", "answer": "<عبارت دقیق متن>"}]
   }
   هر عضو blocks یکی از این شکل‌هاست و "type" آن الزامی است:
   - {"type": "heading", "role": "<نام بخش>", "text": "<سرتیتر>"}
@@ -91,15 +93,57 @@ json_instruction: |
   - {"type": "list", "role": "<نام بخش>", "items": ["<مورد>", ...]}
   - {"type": "table", "role": "<نام بخش>", "caption": "<شماره و عنوان جدول>",
      "header": ["<سرستون>", ...], "rows": [["<خانه>", ...], ...]}
-  - {"type": "figure", "role": "figure", "caption": "<شرح کامل تصویر>"}
+  - {"type": "figure", "role": "figure", "figure_kind": "<allowed kind>",
+     "description_en": "<English visual description>", "caption": "<optional printed Persian caption>",
+     "caption_visible": false, "placement": "inline", "aspect": "landscape"}
   - {"type": "field", "role": "<نام بخش>", "label": "<نام فیلد>", "value": "<مقدار>"}
   قواعد قطعی این قالب:
   ۱. «role» شناسهٔ انگلیسی بخش است؛ همان «role: ...» که در فهرست بخش‌های خواسته‌شده آمده. «role» هرگز در «text» یا «value» تکرار نمی‌شود.
   ۲. «text» فقط محتوای سند است؛ با نام بخش، برچسب، دو نقطهٔ آغازین یا شمارهٔ بخش شروع نمی‌شود.
   ۳. هر جدول با کلیدهای "header" و "rows" می‌آید، نه به‌صورت متن با کاراکتر «|».
-  ۴. برای هر تصویر یک عضو از نوع "figure" با کپشن کامل بیاورید، نه نشانهٔ متنی.
+  ۴. برای هر تصویر یک عضو از نوع "figure" بیاورید، نه نشانهٔ متنی.
   ۵. «heading» فقط سرتیتر کوتاه بخش است (حداکثر ۸ واژه)؛ متن هر بخش در یک عضو جدا از نوع "paragraph" می‌آید و هرگز داخل "heading" نوشته نمی‌شود.
-  ۶. هیچ کلید اضافه‌ای اضافه نکنید و شرحی بیرون از JSON ننویسید.
+  ۶. هر پنج کلید بالا را بیاورید. شرحی بیرون از JSON ننویسید.
+document_metadata_contract: |
+  این بند قالب JSON بالا را تکمیل می‌کند و کلیدهای این بند الزامی هستند.
+  «title» عنوان مشخص فارسی چاپ‌شده روی همین سند است. «title_en» ترجمهٔ انگلیسی
+  همان عنوان است و در صفحه چاپ نمی‌شود.
+  «questions» آرایهٔ سه پرسش و پاسخ فارسی دربارهٔ همین سند است.
+  هر عضو {"question":"<پرسش کوتاه فارسی با علامت سؤال؟>","answer":"<عبارت دقیق سند>"} است.
+  پاسخ را کوتاه و عیناً از یک عنوان، فیلد، پاراگراف یا خانهٔ جدول بردارید؛ رقم و واحد را
+  تغییر ندهید. اگر سؤال به یک بخش مشخص ارجاع دارد، «evidence_role» را برابر role همان بخش
+  بگذارید. در خود متن سند پرسش‌ها را تکرار نکنید. از توضیح تصویر، دانش عمومی و پاسخ
+  استنباطی استفاده نکنید.
+  «description_en» شرح انگلیسی برای جست‌وجو و خارج از متن چاپی است.
+  برای bar یا line، «header» و «rows» همان عضو figure با ۳ تا ۵ ردیف عددی هم‌واحد
+  تکمیل می‌شود. فرضی بودن داده را در متن و نام سنجه مشخص کنید.
+  برای flowchart از همان ساختار گره‌ها و یال‌های diagram استفاده کنید.
+question_rules:
+  administrative_letter: >-
+    موضوع و تاریخ را در دو فیلد با role برابر subject و date چاپ کنید. یک سؤال با
+    evidence_role برابر subject و یک سؤال با evidence_role برابر date بنویسید.
+  financial_invoice: >-
+    یکی از پرسش‌ها دربارهٔ «مبلغ قابل پرداخت به تومان» باشد. شکل آن عضو فقط
+    {"question":"مبلغ قابل پرداخت چند تومان است؟","answer_role":"amount_due"} است.
+    برنامه پاسخ دقیق این پرسش را پس از ساخت فاکتور از مبلغ چاپ‌شده برمی‌دارد.
+figure_review_length: {body_words_min: 80, body_words_max: 210, target_min: 130}
+figure_kind_prompts:
+  bar: >-
+    دربارهٔ یک مورد مشخص و فرضی بنویسید. تصویر این سند نمودار میله‌ای است.
+    یک جدول چاپی با role برابر chart_data و دقیقاً دو ستون بسازید. ستون اول ۳ تا ۵ نام
+    کوتاه و متفاوت برای حالت‌ها دارد. ستون دوم اعداد هم‌واحد دارد و سرستونش نام اندازه،
+    واحد و فرضی بودن داده را بیان می‌کند. اعداد داخل خانه‌ها بدون واحد و فقط عدد باشند.
+    کنار جدول یک عضو figure با figure_kind برابر bar و شرح فارسی و انگلیسی بیاورید.
+  line: >-
+    دربارهٔ روند یک اندازه‌گیری مشخص در یک مثال فرضی بنویسید. تصویر سند نمودار خطی است.
+    یک جدول چاپی با role برابر chart_data و دقیقاً دو ستون بسازید. ستون اول ۳ تا ۵ تاریخ،
+    زمان یا مرحلهٔ مرتب دارد. ستون دوم فقط عدد دارد و سرستونش نام اندازه، واحد و فرضی
+    بودن داده را بیان می‌کند. کنار جدول یک figure با figure_kind برابر line و شرح دو زبانه بیاورید.
+  flowchart: >-
+    تصویر روش انجام کار یا مسیر بررسی درخواست را با گام‌های مشخص نشان می‌دهد.
+    در بدنهٔ چاپی یک list با role برابر visual_steps و ۳ تا ۴ گام کوتاه و پی‌درپی
+    بیاورید. کنار آن یک figure با figure_kind برابر flowchart و شرح فارسی و انگلیسی
+    بگذارید. همان گام‌ها را بدون تغییر در items عضو figure کپی کنید.
 # D37 hook: shown only when the planner gave this unit an image slot. The
 # content stays pure text; [FIG: ...] is a renderer placeholder.
 # D54: in JSON mode these two lines replace the free-prose wording below, which asked
@@ -396,8 +440,44 @@ image_topics:
   battery_circuit:
     subject_field: engineering_technical
     fa: "کارگاه ساخت مدار ساده با باتری ۹ ولت، LED، مقاومت و سیم، با عکس همین قطعات"
+  volcanic_crater:
+    subject_field: education_social
+    fa: "بازدید از دهانهٔ آتشفشان ایراسو در کاستاریکا، با عکس دهانهٔ ایراسو"
+  radio_telescope:
+    subject_field: engineering_technical
+    fa: "آشنایی با رادیوتلسکوپ لاول در رصدخانهٔ جادرل بنک، با عکس بشقاب رادیوتلسکوپ لاول"
+  historic_library:
+    subject_field: literature_culture
+    fa: "معرفی معماری تالار مطالعهٔ کتابخانهٔ جان رایلندز در منچستر، با عکس نمای داخلی همین کتابخانه"
+  hydroelectric_dam:
+    subject_field: engineering_technical
+    fa: "آشنایی با سد هوور و برق‌آبی، با عکس دیواره یا نمای هوایی سد هوور"
+  hydroelectric_dam_aerial:
+    subject_field: engineering_technical
+    fa: "بازدید مجازی از نمای هوایی سد هوور و رود کلرادو، با عکس هوایی از سد هوور"
+  jupiter:
+    subject_field: education_social
+    fa: "آشنایی با سیارهٔ مشتری و لکهٔ سرخ بزرگ، با عکس قرص مشتری از تلسکوپ فضایی هابل"
+  matlock_railway:
+    subject_field: engineering_technical
+    fa: "گردش با قطار در ایستگاه متلاک بث در درهٔ درونت، با عکس ایستگاه متلاک بث"
+  battersea_power_station:
+    subject_field: engineering_technical
+    fa: "بازدید از معماری نیروگاه بترسی لندن، با عکس ساختمان نیروگاه و پل کنار رودخانه"
 
 domain_spec:
+  administrative_letter:
+    length: {body_words_min: 60, body_words_max: 180, target_min: 100}
+    lexicon: none
+    elements: [letterhead, reference_line, date, subject, body_paragraphs, closing, signatory_block, letter_footer]
+    voice: |
+      نامهٔ اداری فارسی یک سازمان خیالی را بنویسید. نامه گیرنده، موضوع و تاریخ،
+      درخواست روشن، بند کوتاه توضیحی و امضاکنندهٔ خیالی داشته باشد.
+      فقط شیء JSON با title، title_en، subtitle، blocks و questions برگردانید.
+    rules:
+      - letterhead نام کامل یک سازمان خیالی و letter_footer نام واحد یا دبیرخانهٔ همان سازمان است. هر کدام یک paragraph مستقل کوتاه باشد. شماره تلفن، نشانی و دامنهٔ واقعی ننویسید.
+      - موضوع کوتاه و تاریخ کامل در فیلدهای مستقل subject و date چاپ می‌شوند.
+      - تاریخ و عبارت موضوع را عیناً در answers مربوطه به کار ببرید.
   financial_invoice:
     content_kind: transaction
     max_tokens: 4800
@@ -415,7 +495,7 @@ domain_spec:
     angle_line: "نوع هر قلم کالا مشخص باشد و از نام‌هایی مثل «محصول الف» و «کالا ۱» پرهیز کنید."
     table_instruction: "یک جدول اقلام با عنوان ستون و سطر بسازید. تعداد یا مبلغ را وارد نکنید."
     output_contract: |
-      فقط یک شیء JSON با کلیدهای title، subtitle و blocks.
+      فقط یک شیء JSON با کلیدهای title، title_en، subtitle، blocks و questions.
       نمونهٔ شکل هر عضو (مقدارهای داخل <> را با دادهٔ سند جایگزین کنید):
       {"type":"field","role":"seller","label":"نام فروشگاه","value":"<نام خیالی>"}
       {"type":"field","role":"buyer","label":"نام مشتری","value":"<نام خیالی، فقط برای فاکتور>"}

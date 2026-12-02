@@ -153,6 +153,11 @@ class RealImage:
     review_note: str = ""
     topics: tuple[str, ...] = ()
     keywords: tuple[str, ...] = ()
+    description: str = ""
+    dataset_id: str = ""
+    dataset_revision: str = ""
+    dataset_split: str = ""
+    dataset_row_id: str = ""
 
     def __post_init__(self) -> None:
         if self.licence not in ALLOWED_LICENCES:
@@ -182,6 +187,11 @@ class RealImage:
     @property
     def aspect(self) -> float:
         return float(self.width) / float(self.height)
+
+    @property
+    def identity(self) -> str:
+        """Identify the original across manifests and thumbnail sizes."""
+        return self.page_url or self.title
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -417,6 +427,11 @@ def record_from_dict(data: dict[str, Any]) -> RealImage:
         review_note=str(data.get("review_note") or ""),
         topics=tuple(str(t) for t in (data.get("topics") or ())),
         keywords=tuple(str(t) for t in (data.get("keywords") or ())),
+        description=str(data.get("description") or ""),
+        dataset_id=str(data.get("dataset_id") or ""),
+        dataset_revision=str(data.get("dataset_revision") or ""),
+        dataset_split=str(data.get("dataset_split") or ""),
+        dataset_row_id=str(data.get("dataset_row_id") or ""),
     )
 
 
@@ -452,11 +467,13 @@ def write_manifest(manifest: RealImageManifest, path: str | Path) -> Path:
     root = Path(path)
     root.mkdir(parents=True, exist_ok=True)
     file = root / "manifest.json"
-    file.write_text(
+    temporary = file.with_suffix(".json.tmp")
+    temporary.write_text(
         json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2, sort_keys=False)
         + "\n",
         encoding="utf-8",
     )
+    temporary.replace(file)
     return file
 
 
@@ -474,6 +491,7 @@ def pick_for_slot(
     require_approved: bool = False,
     topic: str | None = None,
     context: str | None = None,
+    excluded: set[str] | None = None,
 ) -> RealImage | None:
     """Deterministically choose a real image for one figure slot, or ``None``.
 
@@ -485,6 +503,11 @@ def pick_for_slot(
     and whole keyword phrases restrict the pool before the seeded choice.
     """
     pool = manifest.pool(domain)
+    if excluded:
+        pool = [
+            img for img in pool
+            if not excluded.intersection((img.identity, img.sha256, img.source_sha1))
+        ]
     if require_approved:
         pool = [img for img in pool if img.curator_approved]
     if topic:
@@ -574,6 +597,11 @@ def attribution_sidecar(
                 "placed_sha256": placed.get(img.path),
                 "curator_approved": img.curator_approved,
                 "topics": list(img.topics),
+                "description": img.description,
+                "dataset_id": img.dataset_id,
+                "dataset_revision": img.dataset_revision,
+                "dataset_split": img.dataset_split,
+                "dataset_row_id": img.dataset_row_id,
             }
             for img in images
         ],

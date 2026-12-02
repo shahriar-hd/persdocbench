@@ -57,6 +57,7 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 
 Arr = np.ndarray  # float32, shape (H, W, 3), values in [0, 1]
+MAX_DOTS_PER_PAGE = 5
 
 
 @dataclass(slots=True)
@@ -67,6 +68,7 @@ class _State:
     dpi: int
     base_dpi: int
     unit_id: str = ""
+    dots_drawn: int = 0
 
 
 EffectFn = Callable[[_State, np.random.Generator, dict[str, Any]], dict[str, Any]]
@@ -162,6 +164,7 @@ _INT_PARAMS = {
     "quality",
     "target_dpi",
     "stain_count",
+    "count",
     "blur_px",
     "period_px",
     "fold_px",
@@ -377,40 +380,38 @@ def eff_background_hue(
 def eff_speckle(
     st: _State, rng: np.random.Generator, params: dict[str, Any]
 ) -> dict[str, Any]:
-    """Dust, fibre and toner specks on the sheet: sparse soft blobs, not per-pixel impulse.
-
-    ``salt_pepper`` (unapproved) flips individual pixels; dust is a *speck* with a
-    size and a soft edge, which is why it is a separate effect and not a severity of
-    the impulse one.
-    """
-    density = float(_param(rng, params, "density", [0.00005, 0.0004]))
-    size_px = int(_param(rng, params, "size_px", [1, 3]))
-    darkness = float(_param(rng, params, "darkness", [0.10, 0.35]))
-    bright_share = float(_param(rng, params, "bright_share", [0.10, 0.40]))
+    """Place a few soft-edged dust dots on clear parts of the sheet."""
+    requested = int(_param(rng, params, "count", [1, MAX_DOTS_PER_PAGE]))
+    count = min(MAX_DOTS_PER_PAGE - st.dots_drawn, max(0, requested))
+    size_px = max(1, int(_param(rng, params, "size_px", [1, 3])))
+    darkness = float(_param(rng, params, "darkness", [0.12, 0.28]))
     h, w = st.arr.shape[:2]
-    count = max(1, int(density * h * w))
-    specks: list[list[int]] = []
-    for _ in range(count):
+    dots: list[list[int]] = []
+    for _ in range(count * 8):
+        if len(dots) == count:
+            break
         cy = int(rng.integers(0, h))
         cx = int(rng.integers(0, w))
-        r = max(1, int(size_px))
-        y0, y1 = max(0, cy - r), min(h, cy + r + 1)
-        x0, x1 = max(0, cx - r), min(w, cx + r + 1)
+        y0, y1 = max(0, cy - size_px), min(h, cy + size_px + 1)
+        x0, x1 = max(0, cx - size_px), min(w, cx + size_px + 1)
         patch = st.arr[y0:y1, x0:x1]
-        if rng.random() < bright_share:
-            patch[:] = np.clip(patch + float(rng.uniform(0.05, 0.25)), 0.0, 1.0)
-        else:
-            amount = darkness * float(rng.uniform(0.5, 1.0))
-            patch[:] = patch * (1.0 - amount)
-        specks.append([cx, cy, r])
-    return {
-        "density": round(density, 6),
+        if np.any(_luma(patch) < 0.48):
+            continue
+        y, x = np.ogrid[y0:y1, x0:x1]
+        distance_sq = (x - cx) ** 2 + (y - cy) ** 2
+        falloff = np.clip(1.0 - distance_sq / (size_px + 0.5) ** 2, 0.0, 1.0) ** 2
+        patch *= 1.0 - darkness * falloff[:, :, None]
+        dots.append([cx, cy, size_px])
+    st.dots_drawn += len(dots)
+    record: dict[str, Any] = {
         "size_px": size_px,
         "darkness": round(darkness, 4),
-        "bright_share": round(bright_share, 4),
-        "count": count,
-        "sample": specks[:6],
+        "count": len(dots),
+        "sample": dots,
     }
+    if not dots:
+        record["skipped"] = "no_dots_drawn"
+    return record
 
 
 def eff_flashlight(
@@ -466,13 +467,14 @@ def eff_uneven_illumination(
     yy, xx = _grid(h, w)
     d2 = (yy - cy) ** 2 + (xx - cx) ** 2
     field = 1.0 - strength * np.exp(-d2 / (2.0 * sigma * sigma))
-    tilt = float(rng.uniform(-0.05, 0.05))
+    tilt = float(_param(rng, params, "tilt", [-0.05, 0.05]))
     field = field * (1.0 + tilt * (xx / max(w - 1, 1) - 0.5))
     st.arr = st.arr * field[:, :, None]
     return {
         "strength": round(strength, 4),
         "sigma_frac": round(sigma_f, 4),
         "centre": [round(cx / w, 4), round(cy / h, 4)],
+        "tilt": round(tilt, 4),
     }
 
 
@@ -496,6 +498,21 @@ def eff_mild_blur(
     radius = float(_param(rng, params, "radius", [0.4, 0.9]))
     st.arr = _blur(st.arr, radius)
     return {"radius": round(radius, 4)}
+
+
+def eff_digital_noise(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Low-level sensor read noise with a mild scanline bias."""
+    read_sigma = float(_param(rng, params, "read_sigma", [0.003, 0.007]))
+    row_sigma = float(_param(rng, params, "row_sigma", [0.001, 0.0025]))
+    height, width = st.arr.shape[:2]
+    signal = np.sqrt(np.clip(_luma(st.arr), 0.0, 1.0))
+    noise = rng.standard_normal((height, width), dtype=np.float32)
+    noise *= read_sigma * (0.55 + 0.45 * signal)
+    noise += rng.standard_normal((height, 1), dtype=np.float32) * row_sigma
+    st.arr += np.clip(noise, -0.02, 0.02)[:, :, None]
+    return {"read_sigma": round(read_sigma, 5), "row_sigma": round(row_sigma, 5)}
 
 
 def eff_gaussian_noise(
@@ -597,6 +614,37 @@ def eff_page_curl(
     }
 
 
+def _soft_noise(rng: np.random.Generator, height: int, width: int, grid: int) -> np.ndarray:
+    small = rng.normal(0, 0.42, (grid, grid)).astype(np.float32)
+    field = Image.fromarray(small).resize((width, height), Image.Resampling.BICUBIC)
+    result: np.ndarray = np.clip(np.asarray(field, dtype=np.float32), -1.0, 1.0)
+    return result
+
+
+def eff_faded_text(
+    st: _State, rng: np.random.Generator, params: dict[str, Any]
+) -> dict[str, Any]:
+    reference = params.get("text_ink_reference")
+    if not callable(reference):
+        return {"skipped": "text separation unavailable"}
+    paper = _to_arr(reference())
+    if paper.shape != st.arr.shape:
+        return {"skipped": "reference geometry differs"}
+    amount = float(_param(rng, params, "amount", [0.10, 0.34]))
+    mottling = float(_param(rng, params, "mottling", [0.14, 0.40]))
+    height, width = st.arr.shape[:2]
+    local = _soft_noise(rng, height, width, 18) * 0.70
+    local += _soft_noise(rng, height, width, 80) * 0.30
+    weight = np.clip(amount + mottling * local, 0.0, 0.58)
+    delta = paper - st.arr
+    modified = np.any(np.abs(delta) > 1 / 255, axis=2)
+    if not np.any(modified):
+        return {"skipped": "no printed text"}
+    st.arr = st.arr + weight[:, :, None] * delta
+    return {"amount": round(amount, 4), "mottling": round(mottling, 4),
+            "text_pixel_share": round(float(np.mean(modified)), 5), "mask": "pdf_text_layer"}
+
+
 def eff_shadow_gradient(
     st: _State, rng: np.random.Generator, params: dict[str, Any]
 ) -> dict[str, Any]:
@@ -611,6 +659,7 @@ def eff_shadow_gradient(
     extent = float(_param(rng, params, "extent", [0.15, 0.50]))
     side = str(_param(rng, params, "side", ["bottom", "left", "right", "top"]))
     layers = int(_param(rng, params, "layers", [1, 2]))
+    texture = float(_param(rng, params, "texture", 0.0))
     h, w = st.arr.shape[:2]
 
     def ramp(axis_len: int, reverse: bool, reach: float) -> np.ndarray:
@@ -644,6 +693,9 @@ def eff_shadow_gradient(
     else:
         side2 = side
     field = np.broadcast_to(field, (h, w)).astype(np.float32)
+    if texture:
+        blotches = 0.76 * _soft_noise(rng, h, w, 7) + 0.24 * _soft_noise(rng, h, w, 28)
+        field = np.asarray(1.0 - (1.0 - field) * (1.0 + texture * blotches), dtype=np.float32)
     st.arr = st.arr * field[:, :, None]
     return {
         "strength": round(strength, 4),
@@ -652,6 +704,7 @@ def eff_shadow_gradient(
         "layers": layers_used,
         "second_side": side2,
         "profile": "smoothstep_penumbra",
+        "texture": round(texture, 4),
     }
 
 
@@ -765,6 +818,7 @@ def eff_occlusion(
 
 EFFECTS: dict[str, EffectFn] = {
     "aging": eff_aging,
+    "faded_text": eff_faded_text,
     "ink_bleed": eff_ink_bleed,
     "show_through": eff_show_through,
     "uneven_illumination": eff_uneven_illumination,
@@ -774,6 +828,7 @@ EFFECTS: dict[str, EffectFn] = {
     "flashlight": eff_flashlight,
     "jpeg": eff_jpeg,
     "mild_blur": eff_mild_blur,
+    "digital_noise": eff_digital_noise,
     "gaussian_noise": eff_gaussian_noise,
     "salt_pepper": eff_salt_pepper,
     "rotation": eff_rotation,
@@ -789,7 +844,15 @@ EFFECTS: dict[str, EffectFn] = {
 
 # Effects implemented but deliberately absent from every approved profile.
 UNAPPROVED_EFFECTS: frozenset[str] = frozenset(
-    {"gaussian_noise", "salt_pepper", "crop_border", "fold", "occlusion"}
+    {
+        "gaussian_noise",
+        "salt_pepper",
+        "crop_border",
+        "fold",
+        "occlusion",
+        "paper_texture",
+        "background_hue",
+    }
 )
 
 

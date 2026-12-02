@@ -49,6 +49,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html import unescape
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +175,7 @@ def strip_html(value: str) -> str:
             depth = max(0, depth - 1)
         elif depth == 0:
             out.append(char)
-    return " ".join("".join(out).split())
+    return " ".join(unescape("".join(out)).split())
 
 
 #: Bitmap formats a page figure may be. JPEG and PNG only: those are the two a print or
@@ -184,7 +185,9 @@ def strip_html(value: str) -> str:
 PLACEABLE_MIME = ("image/jpeg", "image/png")
 
 
-def download(url: str, dest: Path) -> tuple[int, int]:
+def download(
+    url: str, dest: Path, *, max_bytes: int | None = None
+) -> tuple[int, int]:
     """Fetch one bitmap to ``dest``, retrying a throttle the same way the API does.
 
     ``upload.wikimedia.org`` throttles independently of the API host, so a script that
@@ -195,7 +198,9 @@ def download(url: str, dest: Path) -> tuple[int, int]:
     for attempt in range(MAX_ATTEMPTS):
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
-                payload = response.read()
+                payload = response.read() if max_bytes is None else response.read(max_bytes + 1)
+            if max_bytes is not None and len(payload) > max_bytes:
+                raise ValueError(f"image exceeds the {max_bytes}-byte download limit")
             if not payload:
                 raise urllib.error.URLError("empty response body")
             dest.write_bytes(payload)
@@ -339,6 +344,7 @@ def main() -> int:
                         curator_approved=False,
                         fetched_url=url,
                         source_sha1=str(info.get("sha1") or ""),
+                        description=strip_html(meta(ext, "ImageDescription")),
                     )
                 )
         manifest.images[domain] = kept

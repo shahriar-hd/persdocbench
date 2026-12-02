@@ -25,7 +25,6 @@ import argparse
 import json
 import random
 import re
-import subprocess
 import sys
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -37,6 +36,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from persdocbench.content.blocks import strip_inline_figure_markup  # noqa: E402
 from persdocbench.content.markdown import (  # noqa: E402
     is_separator_row,
 )
@@ -45,7 +45,7 @@ from persdocbench.content.runs import run_records  # noqa: E402
 try:
     import fitz  # PyMuPDF
     import weasyprint
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(
         "renderer needs weasyprint, pymupdf and pillow: "
@@ -53,25 +53,12 @@ except ImportError as exc:  # pragma: no cover
     ) from None
 
 
-def font_file(family: str) -> str | None:
-    """Resolve a fontconfig family to a font file for Pillow figure captions."""
-    try:
-        out = subprocess.run(
-            ["fc-match", "-f", "%{file}", family], capture_output=True, text=True
-        ).stdout.strip()
-        return out or None
-    except FileNotFoundError:
-        return None
-
-
 # Table-separator logic lives in the package (mypy-strict, dependency-free) so the
 # renderer and the markdown preview cannot drift apart; see the 2026-11-19 defect.
 _IS_SEPARATOR_ROW = is_separator_row
 
 
-def figure_png(
-    caption: str, seed: int, out_path: Path, font_file_path: str | None
-) -> None:
+def figure_png(seed: int, out_path: Path) -> None:
     """Seeded placeholder bar chart. Gate 4 replaces this with real figures."""
     rng = random.Random(seed)
     w, h = 640, 300
@@ -85,11 +72,6 @@ def figure_png(
         dr.rectangle([x0, h - 40 - bh, x0 + 42, h - 40], fill=(70 + i * 12, 120, 190))
         dr.text((x0 + 12, h - 34), str(i + 1), fill=(40, 40, 40))
     dr.line([(40, h - 40), (w - 30, h - 40)], fill=(60, 60, 60), width=2)
-    if font_file_path:
-        fnt = ImageFont.truetype(font_file_path, 20)
-        dr.text((w // 2, 12), caption[:60], fill=(30, 30, 30), anchor="ma", font=fnt)
-    else:
-        dr.text((w // 2, 12), "fig " + str(seed)[:6], fill=(30, 30, 30))
     img.save(out_path, "PNG")
 
 
@@ -114,6 +96,9 @@ def blocks_to_html(blocks: list[dict], unit_id: str, fig_dir: Path) -> tuple[str
         btype = str(blk.get("type", ""))
         role = str(blk.get("role", ""))
         cls = role_cls(role)
+        text = blk.get("text")
+        if btype != "figure" and isinstance(text, str):
+            blk = {**blk, "text": strip_inline_figure_markup(text)}
         text = escape(str(blk.get("text", "")))
         if btype == "title" and text:
             out.append(f'<h1 class="doc-title{cls}">{text}</h1>')
@@ -161,13 +146,10 @@ def blocks_to_html(blocks: list[dict], unit_id: str, fig_dir: Path) -> tuple[str
             html.append("</table></div>")
             out.append("".join(html))
         elif btype == "figure":
-            caption = str(blk.get("caption") or blk.get("text") or "")
             fig_path = fig_dir / f"{unit_id}_f{figs}.png"
-            figure_png(caption, figs + 1, fig_path, font_file_path())
+            figure_png(figs + 1, fig_path)
             out.append(
-                f'<div class="figure{cls}"><img src="{fig_path.name}" '
-                f'alt="{escape(caption)}"/>'
-                f'<div class="figcaption">{escape(caption)}</div></div>'
+                f'<div class="figure{cls}"><img src="{fig_path.name}" alt=""></div>'
             )
             figs += 1
         elif btype == "dialogue":
@@ -253,32 +235,18 @@ def text_to_html(text: str, unit_id: str, fig_dir: Path) -> tuple[str, int]:
             i += 1
             continue
         if "[FIG:" in stripped:
-            start = stripped.find("[FIG:")
-            end = stripped.find("]", start)
-            caption = stripped[start + 5 : end].strip() if end > start else ""
+            prose = strip_inline_figure_markup(stripped)
+            if prose:
+                out.append(f"<p>{escape(prose)}</p>")
             fig_path = fig_dir / f"{unit_id}_f{figs}.png"
-            figure_png(caption, figs + 1, fig_path, font_file_path())
-            out.append(
-                f'<div class="figure"><img src="{fig_path.name}" alt="{escape(caption)}"/>'
-                f'<div class="figcaption">{escape(caption)}</div></div>'
-            )
+            figure_png(figs + 1, fig_path)
+            out.append(f'<div class="figure"><img src="{fig_path.name}" alt=""></div>')
             figs += 1
             i += 1
             continue
         out.append(f"<p>{escape(stripped)}</p>")
         i += 1
     return "\n".join(out), figs
-
-
-_FONT_CACHE: dict[str, str | None] = {}
-
-
-def font_file_path() -> str | None:
-    fam = _FONT_CACHE.get("family")
-    if fam not in _FONT_CACHE:
-        _FONT_CACHE["family"] = fam
-        _FONT_CACHE["path"] = font_file(fam) if fam else None
-    return _FONT_CACHE["path"]
 
 
 def _css(family: str, font_pt: float, margin_cm: float) -> str:
@@ -295,7 +263,6 @@ def _css(family: str, font_pt: float, margin_cm: float) -> str:
     th {{ background: #eee; }}
     .figure {{ text-align: center; margin: 8pt 0; }}
     .figure img {{ max-width: 88%; border: 0.6pt solid #999; }}
-    .figcaption {{ font-size: {font_pt * 0.86:.1f}pt; color: #333; margin-top: 2pt; }}
     pre {{ direction: ltr; text-align: left; background: #f4f4f4; padding: 6pt;
           font-size: {font_pt * 0.77:.1f}pt; border: 0.4pt solid #bbb; }}
     """
@@ -577,7 +544,6 @@ def main(argv: list[str] | None = None) -> int:
         if record.get("domain") not in manual
     ]
 
-    _FONT_CACHE["family"] = args.font
     if args.image_slots_only:
         recs = [r for r in recs if r.get("image_slot")]
 

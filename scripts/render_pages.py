@@ -36,12 +36,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import zlib
 from collections import defaultdict
-from dataclasses import replace
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from functools import cache, partial
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -55,17 +60,21 @@ import weasyprint  # noqa: E402  (render extra)
 import yaml  # noqa: E402
 from PIL import Image, ImageOps  # noqa: E402
 
-from persdocbench.content.blocks import page_words  # noqa: E402
+from persdocbench.content.blocks import flatten_markdown, page_words  # noqa: E402
+from persdocbench.content.figures import PLACEMENTS, REFILL_DOMAINS, printed_caption  # noqa: E402
+from persdocbench.content.formulas import latex_fragment  # noqa: E402
+from persdocbench.content.questions import visible_fragments  # noqa: E402
 from persdocbench.content.runs import run_records  # noqa: E402
 from persdocbench.render import assets as ast  # noqa: E402
 from persdocbench.render import augment as aug  # noqa: E402
-from persdocbench.render import designs, fit  # noqa: E402
-from persdocbench.render import figures as figs  # noqa: E402
+from persdocbench.render import designs, fit, stationery  # noqa: E402
 from persdocbench.render import fonts as fnt  # noqa: E402
 from persdocbench.render import real_images as ri  # noqa: E402
 from persdocbench.render import recipe as rc  # noqa: E402
 from persdocbench.render import style as sty  # noqa: E402
 from persdocbench.render import templates as tpl  # noqa: E402
+from persdocbench.render.document_graphics import Chart, draw_graphic  # noqa: E402
+from persdocbench.render.figure_plan import Placement, plan_figures  # noqa: E402
 
 
 def config_path() -> Path:
@@ -82,6 +91,7 @@ def load_config() -> dict:
     return yaml.safe_load(config_path().read_text(encoding="utf-8"))
 
 
+@cache
 def installed_family_file(family: str) -> str | None:
     """Resolve only an actual match, since fontconfig also returns generic fallbacks."""
     try:
@@ -120,6 +130,70 @@ def _size_weights(fixed: dict) -> list[float]:
 # --------------------------------------------------------------------------- #
 # page building
 # --------------------------------------------------------------------------- #
+def figure_display(
+    block: dict[str, Any], *, size: str, margin_cm: float, font_pt: float,
+    columns: int, scale: float, aspect: float, src: str, domain: str, seed: int,
+    design: dict[str, Any] | None = None, border: bool = False,
+) -> tuple[tpl.FigureDisplay, dict[str, Any]]:
+    low, high = tpl.MULTI_COLUMN_FIGURE_PCT if columns > 1 else tpl.SINGLE_COLUMN_FIGURE_PCT
+    rng = np.random.default_rng(seed)
+    percent = float(np.clip(rng.uniform(low + 2, high) * scale, low, high))
+    page_width, _ = tpl.page_dimensions_pt(size)
+    working_width = page_width - 2 * margin_cm / 2.54 * 72 - (27 if border else 0)
+    column_width = (working_width - (columns - 1) * 1.2 * font_pt) / columns
+    requested = str(block.get("placement") or "inline")
+    placement = requested if requested in PLACEMENTS else "inline"
+    side = str(rng.choice(["right", "left", "center"]))
+    if placement in {"square", "tight", "through"}:
+        side = str(rng.choice(["right", "left"]))
+        if columns > 1:
+            placement = "top_bottom"
+    layout = (design or {}).get("layout")
+    if domain in {"poster", "website"}:
+        placement, side = "inline", "center"
+        percent = min(96.0, 71.0 * scale)
+        split = float(str((design or {}).get("hero-width") or "44%").rstrip("%")) / 100
+        if layout in {"web-product", "web-reverse"}:
+            column_width = (working_width - 43) * split
+            percent = 95.0
+        elif layout == "web-sidebar":
+            column_width = (working_width - 9) * 0.75 - 28
+        elif domain == "website":
+            column_width = working_width - 28
+        elif layout == "poster-art-split":
+            column_width = (working_width - 14) * split
+            percent = 95.0
+        elif layout == "poster-frame":
+            column_width = working_width - 26
+    max_height = tpl.figure_max_height_pt(size, margin_cm) * (0.88 if columns > 1 else 1.0)
+    width = max(1.0, min(column_width * percent / 100, max_height * aspect))
+    caption = printed_caption(block, domain)
+    return (
+        tpl.FigureDisplay(src, width, placement, side, caption),
+        {"placement_requested": requested, "placement": placement, "side": side,
+         "width_pct": round(width / max(1.0, column_width) * 100, 2),
+         "width_pt": round(width, 2), "aspect_ratio": round(aspect, 4),
+         "caption_visible": bool(caption),
+         "wrap_geometry": "rectangle" if placement in {"square", "tight", "through"} else None},
+    )
+
+
+def formula_image(latex: str, path: Path) -> tuple[int, int] | None:
+    if not latex:
+        return None
+    if not path.is_file():
+        from matplotlib.font_manager import FontProperties
+        from matplotlib.mathtext import math_to_image
+
+        try:
+            math_to_image(f"${latex}$", str(path), prop=FontProperties(size=16), dpi=240, color="#111111")
+        except ValueError:
+            path.unlink(missing_ok=True)
+            return None
+    with Image.open(path) as image:
+        return image.size
+
+
 def build_page(
     rec: dict,
     *,
@@ -134,10 +208,10 @@ def build_page(
     style: dict[str, Any] | None = None,
     design: dict[str, Any] | None = None,
     figure_scale: float = 1.0,
-    dpi: int = 0,
+    leading: float = 1.55,
     signature_src: str | None = None,
     signature_width_pct: float = 22.0,
-    real_images: Any = None,
+    placements: tuple[Placement, ...] = (),
 ) -> tuple[str, dict[str, int], dict[str, Any]]:
     """Return ``(html_document, render_counts, figure_report)``.
 
@@ -147,8 +221,6 @@ def build_page(
     the recipe must not describe them with one word (D40, D69/A4).
     """
     fig_dir = out_dir / "assets" / unit_id
-    fig_dir.mkdir(parents=True, exist_ok=True)
-    made: dict[str, str] = {}
     report: dict[str, Any] = {
         "slots": 0,
         "generated": 0,
@@ -157,100 +229,90 @@ def build_page(
         "kinds": [],
         "credits": [],
         "placed_sha256": {},
+        "details": [],
+        "formulas": [],
     }
 
-    def use_real_image(block: dict, idx: int) -> str | None:
-        """Place a sourced real image for this slot, or return ``None``.
+    blocks = list(rec.get("blocks") or [])
+    block_index = {id(block): index for index, block in enumerate(blocks)}
+    selected = {item.index: item for item in placements}
+    columns = int((style or {}).get("columns") or 1)
 
-        ``None`` is a legitimate answer and stays one: the slot is left empty and the
-        recipe says ``none``. Falling back to a drawn illustration here would be
-        exactly the substitution D69 forbids.
-        """
-        if real_images is None:
-            return None
-        caption = str(block.get("caption") or block.get("text") or "")
-        title = next(
-            (b.get("text") for b in rec.get("blocks", []) if b.get("type") == "title"),
-            "",
-        )
-        img = ri.pick_for_slot(
-            real_images,
-            domain,
-            index=idx,
-            seed=zlib.crc32(unit_id.encode()),
-            topic=rec.get("image_topic"),
-            context=caption or str(title or ""),
-        )
-        if img is None:
-            return None
-        src = real_images.resolve(img)
-        if not src.is_file() or ri.sha256_file(src) != img.sha256:
-            return None
-        max_w = max(160, round(900 * float(figure_scale)))
-        drawn_h = figure_height(
-            max_w, str(block.get("role") or ""), str(block.get("caption") or "")
-        )
-        try:
-            with Image.open(src) as original:
-                handle = ImageOps.exif_transpose(original).convert("RGB")
-                fit_w, fit_h, _scaled = ri.aspect_policy_fit(
-                    handle.width, handle.height, max_w, drawn_h
-                )
-                target = fig_dir / f"real-{idx}.png"
-                handle.resize((fit_w, fit_h), Image.Resampling.LANCZOS).save(
-                    target, "PNG"
-                )
-        except (OSError, ValueError):
-            # A real image that cannot be decoded is dropped, not replaced: a decoder
-            # failure is not a licence to draw something and call it sourced.
-            return None
-        rel = f"assets/{unit_id}/{target.name}"
-        made[rel] = "real_source"
-        report["real"] += 1
-        report["kinds"].append("real_source")
-        report["credits"].append(img)
-        report["placed_sha256"][img.path] = ri.sha256_file(target)
-        return rel
-
-    def figure_src(block: dict) -> str | None:
-        # Figures are a pure function of (kind, seed, width, height): a re-render must
-        # produce the same pixels, so the seed is derived from the unit, not from the clock.
-        # The kind rotates through the domain's pool so two figures on one page differ.
-        idx = report["slots"]
+    def figure_src(block: dict) -> tpl.FigureDisplay | None:
         report["slots"] += 1
-        real = use_real_image(block, idx)
-        if real is not None:
-            return real
-        kind = figs.figure_kind_for(domain, index=idx)
-        if kind == figs.NONE_KIND:
-            # The caption remains part of the content and the slot is recorded as empty.
+        index = block_index[id(block)]
+        if (placement := selected.get(index)) is None:
             report["placeholder"] += 1
             report["kinds"].append("none")
             return None
-        caption = str(block.get("caption") or "")
-        seed = zlib.crc32(f"{idx}|{unit_id}".encode())
-        path = fig_dir / f"fig-{idx}.png"
-        width = max(160, round(900 * float(figure_scale)))
-        # The bound is a property of the sheet, so it is recomputed per rung: a page that
-        # is promoted to a larger sheet may lawfully carry a taller figure.
-        max_px = 0
-        if dpi > 0:
-            cap_pt = tpl.figure_max_height_pt(str(size), margin_cm)
-            max_px = round(cap_pt / 72.0 * dpi)
-        height = int(
-            figure_height(width, str(block.get("role") or ""), caption, max_height=max_px)
+        fig_dir.mkdir(parents=True, exist_ok=True)
+        detail: dict[str, Any] = {"block_id": f"b{index}"}
+        if placement.image is not None and placement.path is not None:
+            img = placement.image
+            path = fig_dir / f"figure-{index}-{img.sha256[:12]}.png"
+            try:
+                if not path.is_file():
+                    with Image.open(placement.path) as original:
+                        handle = ImageOps.exif_transpose(original).convert("RGB")
+                        handle.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+                        handle.save(path, "PNG")
+            except (OSError, ValueError):
+                report["placeholder"] += 1
+                report["kinds"].append("none")
+                return None
+            report["real"] += 1
+            report["kinds"].append("real_source")
+            report["credits"].append(img)
+            report["placed_sha256"][img.path] = ri.sha256_file(path)
+            detail.update(kind="photo", match_score=placement.score, source_sha256=img.sha256)
+        elif graphic := placement.graphic:
+            font_path = installed_family_file("Vazirmatn") or installed_family_file(family)
+            if font_path is None:
+                report["placeholder"] += 1
+                report["kinds"].append("none")
+                return None
+            default_shape = "portrait" if not isinstance(graphic, Chart) and graphic.layout == "vertical" else "landscape"
+            shape = str(block.get("aspect") or default_shape)
+            height = {"portrait": 970, "square": 840, "landscape": 540}.get(shape, 540)
+            asset_id = aug.sha256_bytes(repr((graphic, height, font_path)).encode())[:12]
+            path = fig_dir / f"figure-{index}-{asset_id}.png"
+            if not path.is_file():
+                draw_graphic(graphic, font_path, 900, height).save(path)
+            report["generated"] += 1
+            kind = graphic.kind if isinstance(graphic, Chart) else str(block.get("figure_kind") or "diagram")
+            report["kinds"].append(kind)
+            detail.update(kind=kind, data=asdict(graphic))
+        else:
+            return None
+        with Image.open(path) as handle:
+            aspect = handle.width / handle.height
+        display, geometry = figure_display(
+            block, size=size, margin_cm=margin_cm, font_pt=font_pt, columns=columns,
+            scale=figure_scale, aspect=aspect, src=f"assets/{unit_id}/{path.name}",
+            domain=domain, seed=zlib.crc32(f"{unit_id}|{index}".encode()),
+            design=design, border=bool((style or {}).get("border_css")),
         )
-        figs.figure_image(kind, seed=seed, width=width, height=height).save(path, "PNG")
-        made[str(path)] = kind
-        report["generated"] += 1
-        report["kinds"].append(kind)
-        return f"assets/{unit_id}/{path.name}"
+        report["details"].append({**detail, **geometry})
+        return display
 
-    blocks = list(rec.get("blocks") or [])
+    def formula_src(block: dict) -> tuple[str, float] | None:
+        index = block_index[id(block)]
+        fig_dir.mkdir(parents=True, exist_ok=True)
+        latex = latex_fragment(block.get("latex"))
+        formula_id = aug.sha256_bytes(latex.encode())[:12]
+        path = fig_dir / f"formula-{index}-{formula_id}.png"
+        if drawing := formula_image(latex, path):
+            report["formulas"].append({"block_id": f"b{index}", "latex": latex})
+            return f"assets/{unit_id}/{path.name}", (drawing[0] * 72 / 240) * font_pt / 11
+        report.setdefault("invalid_formulas", []).append(f"b{index}")
+        return None
+
     # `block_ids` writes a stable id per content block: Gate-5's ground truth is derived
     # from the layout tree, and the id is what ties a box back to the block it came from.
     body, counts = tpl.render_blocks(
-        blocks, figure_src=figure_src, block_ids=True, template=template, design=design
+        blocks, figure_src=figure_src, formula_src=formula_src,
+        block_ids=True, template=template, design=design,
+        omit_missing_figures=True,
     )
     if signature_src:
         # A signature is page furniture: it is placed at the foot of the sheet, carries no
@@ -267,9 +329,10 @@ def build_page(
         template=template,
         style=style,
         design=design,
+        leading=leading,
     )
     doc = tpl.document_html(body, css=css, title=unit_id)
-    report["files"] = len(made)
+    report["files"] = report["real"] + report["generated"]
     report["rendered"] = counts.get("figure", 0)
     report["source"] = figure_source_label(report)
     if report["credits"]:
@@ -304,26 +367,36 @@ def figure_source_label(report: dict[str, Any]) -> str:
     return "none"
 
 
-def figure_height(width: int, role: str, caption: str, *, max_height: int = 0) -> int:
-    """Figure aspect ratio, seeded by the caption so it is stable per figure.
-
-    ``max_height`` is the pixel height of the page's declared figure bound
-    (:func:`persdocbench.render.templates.figure_max_height_pt` at this render DPI). The
-    bitmap is clipped to it so the drawn image is the laid-out image; the CSS bound stays
-    in the stylesheet as the hard stop for any image the renderer does not draw itself.
-    """
-    r = zlib.crc32(f"{role}|{caption}".encode()) & 0xFFFF
-    height = int(width * (0.42 + (r % 1000) / 1000.0 * 0.55))
-    if max_height > 0:
-        height = min(height, int(max_height))
-    return max(32, height)
-
-
 # --------------------------------------------------------------------------- #
 # PDF -> PNG with a one-page fit ladder (D45)
 # --------------------------------------------------------------------------- #
-def _render_pdf(doc: str, base_url: Path) -> bytes:
-    return weasyprint.HTML(string=doc, base_url=str(base_url)).write_pdf()
+def _render_pdf(doc: str, base_url: Path) -> tuple[bytes, dict[str, tuple[float, ...]]]:
+    result = weasyprint.HTML(string=doc, base_url=str(base_url)).render()
+    return result.write_pdf(), result.pages[0].anchors
+
+
+def occupancy(page: fitz.Page, margin_cm: float, columns: int, visuals: list[tuple[float, ...]]) -> float:
+    """Measure vertical content use per text column in the PDF."""
+    margin = margin_cm * 72 / 2.54
+    width, height = page.rect.width, page.rect.height
+    lane_width = max(1.0, (width - 2 * margin) / columns)
+    working_height = max(1.0, height - 2 * margin)
+    boxes = [block[:4] for block in page.get_text("blocks") if block[6] == 0 and block[4].strip()]
+    boxes.extend(visuals)
+    total = 0.0
+    for lane in range(columns):
+        start, end = margin + lane * lane_width, margin + (lane + 1) * lane_width
+        intervals = sorted(
+            (max(margin, y0 - 1.8), min(height - margin, y1 + 1.8))
+            for x0, y0, x1, y1 in boxes
+            if min(x1, end) - max(x0, start) > min(12.0, lane_width * 0.16)
+            and y1 > margin and y0 < height - margin
+        )
+        previous = margin
+        for lo, hi in intervals:
+            total += max(0.0, hi - max(lo, previous))
+            previous = max(previous, hi)
+    return float(np.clip(total / (working_height * columns), 0, 1))
 
 
 def measured_page_pt(pdf: bytes) -> tuple[float, float]:
@@ -345,7 +418,7 @@ def fit_one_page(
     unit_id: str,
     base_url: Path,
     page_opts: dict[str, Any],
-    real_images: Any = None,
+    placements: tuple[Placement, ...] = (),
 ) -> tuple[bytes, dict[str, Any], dict[str, int], dict[str, Any]]:
     """Walk the ladder until the document occupies exactly one page.
 
@@ -359,9 +432,11 @@ def fit_one_page(
     # size of *this* page's figure. They compose (a small figure on a cramped page is
     # smaller still), which is why the recipe records the product, not either input.
     style_scale = float(opts.pop("style_figure_scale", 1.0))
-    render_dpi = int(opts.pop("dpi", 0) or 0)
     margin_scale = float(opts.pop("margin_scale", 1.0))
     height_growth = float(opts.pop("height_growth", 1.0))
+    minimum_fill = float(opts.pop("minimum_fill", 0.60))
+    columns = int(opts.get("style", {}).get("columns") or 1)
+    flexible_height = str(opts.get("template")) in {designs.RECEIPT, designs.WEBSITE, designs.POSTER}
     promotion = None
     if height_growth > 1:
         width, height = tpl.page_dimensions_pt(nominal)
@@ -393,37 +468,59 @@ def fit_one_page(
         fit.FIT_LADDER[-1][1],
         fit.FIT_LADDER[-1][2],
     )
+    def attempt(size: str, font_pt: float, margin_cm: float, scale: float, leading: float) -> tuple[bytes, int, float, dict, dict]:
+        try:
+            doc, rendered, report = build_page(
+                rec, out_dir=out_dir, unit_id=unit_id, font_pt=font_pt,
+                margin_cm=margin_cm, figure_scale=max(fit.MIN_FIGURE_SCALE, scale * style_scale),
+                leading=leading, placements=placements, **{**opts, "size": size},
+            )
+            pdf, anchors = _render_pdf(doc, base_url)
+            visuals = [
+                tuple(value * 0.75 for value in anchors[item["block_id"]])
+                for item in [*report["details"], *report["formulas"]]
+                if item["block_id"] in anchors
+            ]
+            with fitz.open(stream=pdf, filetype="pdf") as handle:
+                pages = handle.page_count
+                fill = occupancy(handle[0], margin_cm, columns, visuals) if pages == 1 else 0.0
+        except Exception as exc:  # a layout engine failure is data, not a crash
+            render_errors.append(f"{size}:{type(exc).__name__}: {str(exc)[:140]}")
+            return b"", 0, 0.0, {}, {}
+        report.update(html=doc, anchors=anchors)
+        return pdf, pages, fill, rendered, report
+
     for attempts, (size, font_pt, margin_cm, figure_scale) in enumerate(plan, start=1):
         margin_cm = round(margin_cm * margin_scale, 3)
-        doc, counts, fig_report = build_page(
-            rec,
-            out_dir=out_dir,
-            unit_id=unit_id,
-            font_pt=font_pt,
-            margin_cm=margin_cm,
-            figure_scale=max(fit.MIN_FIGURE_SCALE, figure_scale * style_scale),
-            dpi=render_dpi,
-            real_images=real_images,
-            **{**opts, "size": size},
-        )
-        try:
-            pdf = _render_pdf(doc, base_url)
-        except Exception as exc:  # a layout engine failure is data, not a crash
-            # weasyprint can abort a page it cannot lay out (assert not page_is_empty). On
-            # 2026-11-25 that ended a 1,500-unit run at unit 31. A rung that cannot be laid
-            # out is a rung that failed: record it and walk on, so one degenerate page can
-            # never destroy an unattended 4,500-image run.
-            render_errors.append(f"{size}:{type(exc).__name__}")
+        pdf, pages, fill, counts, fig_report = attempt(size, font_pt, margin_cm, figure_scale, 1.55)
+        if not pdf:
             reached = (size, font_pt, margin_cm, figure_scale)
             continue
-        with fitz.open(stream=pdf, filetype="pdf") as handle:
-            pages = handle.page_count
         reached = (size, font_pt, margin_cm, figure_scale)
         if attempts == 1:
             first_spill = 0 if pages == 1 else pages
         if pages == 1:
-            fig_report["html"] = doc
+            initial_fill = fill
+            refits = 0
+            leading_used = 1.55
+            if fill < minimum_fill:
+                choices = [(size, font_pt + 1.5, margin_cm, figure_scale * 1.09, 1.60),
+                           (size, font_pt + 2.5, margin_cm, figure_scale * 1.17, 1.68)]
+                if flexible_height:
+                    width, height = tpl.page_dimensions_pt(size)
+                    choices.append((f"{width:g}x{height * 0.77:g}pt", font_pt + 1, margin_cm, figure_scale, 1.59))
+                for new_size, new_font, new_margin, new_scale, leading in choices:
+                    refits += 1
+                    candidate, page_total, score, new_counts, new_report = attempt(new_size, new_font, new_margin, new_scale, leading)
+                    if page_total == 1 and score > fill:
+                        pdf, fill, counts, fig_report = candidate, score, new_counts, new_report
+                        reached = (new_size, new_font, new_margin, new_scale)
+                        leading_used = leading
+                    if fill >= minimum_fill:
+                        break
             geometry = fit.geometry_meta(nominal, len(plan), attempts, reached)
+            geometry.update(occupied_fraction=round(fill, 4), initial_occupied_fraction=round(initial_fill, 4),
+                            fill_attempts=refits, needs_more_text=fill < minimum_fill, leading=leading_used)
             if render_errors:
                 # A page that only fits after a failed rung is still a page, but the
                 # failure is recorded: it is the only trace that the ladder stepped around
@@ -570,6 +667,52 @@ def signature_for(
     return f"assets/{unit_id}/{path.name}", width_pct, {**record, "width_pct": width_pct}
 
 
+def stationery_for(rec: dict, template: str, out_dir: Path, seed: int) -> dict[str, Any]:
+    if template not in {"letter", designs.INVOICE, designs.RECEIPT}:
+        return {}
+    uid = str(rec["unit_id"])
+    rng = _rng_for("stationery", uid, seed)
+    directory = out_dir / "assets" / uid
+    blocks = rec.get("blocks") or []
+    letter = template == "letter"
+    data: dict[str, Any] = {}
+    if letter:
+        data["layout"] = ("letter-start", "letter-centered", "letter-reverse", "letter-banded")[int(rng.integers(4))]
+    if letter or (rng.random() < 0.50 and any(b.get("role") == "seller" and b.get("value") for b in blocks)):
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "logo.png"
+        mark = stationery.write_logo(path, rng)
+        data.update(logo_src=path.relative_to(out_dir).as_posix(), logo_kind=mark, logo_sha256=ri.sha256_file(path))
+    holder = designs.invoice_stamp_holder(blocks) if template == designs.INVOICE else None
+    if holder is not None:
+        data["stamp_holder"] = holder
+    if holder is not None or (letter and any(block.get("role") == "signatory_block" for block in blocks)):
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "stamp.png"
+        stamp = stationery.write_stamp(path, rng)
+        data.update(stamp_src=path.relative_to(out_dir).as_posix(), stamp={**stamp, "sha256": ri.sha256_file(path)})
+    return data
+
+
+def letter_blocks(rec: dict) -> dict:
+    blocks = list(rec.get("blocks") or [])
+    for role, text in (("letterhead", "دبیرخانهٔ امور اداری"), ("letter_footer", "بایگانی مکاتبات")):
+        if not any(block.get("role") == role for block in blocks):
+            blocks.append({"type": "paragraph", "role": role, "text": text})
+    return {**rec, "blocks": blocks}
+
+
+def paper_without_text(pdf_path: Path, dpi: int, mode: str) -> Image.Image:
+    with fitz.open(pdf_path) as document:
+        page = document[0]
+        if page.get_texttrace():
+            page.add_redact_annot(page.rect, fill=False, cross_out=False)
+            page.apply_redactions(images=0, graphics=0, text=0)
+        pixels = page.get_pixmap(dpi=dpi)
+        result = Image.frombytes("RGB", (pixels.width, pixels.height), pixels.samples)
+    return result.convert("L").convert("RGB") if mode == "grayscale" else result
+
+
 def write_condition(
     base: Image.Image,
     page: dict,
@@ -585,6 +728,8 @@ def write_condition(
     dpi = page["geometry"]["render_dpi"]
     mode = page["image"]["colour"]
     context: dict[str, Any] = {"unit_id": unit_id, "seed": seed, "condition": condition}
+    if condition == "P1a":
+        context["text_ink_reference"] = partial(paper_without_text, out_dir / "pdfs" / f"{unit_id}.pdf", dpi, mode)
     if back is not None and clean_dir is not None:
         context.update(
             back_page=aug.load_image(clean_dir / back["image"]["file"]),
@@ -623,6 +768,29 @@ def write_condition(
     )
 
 
+def rendered_labels(rec: dict, report: dict) -> tuple[list[dict], list[dict]]:
+    anchors = report.get("anchors") or {}
+    source = rec.get("blocks") or []
+    ids = dict.fromkeys(re.findall(r'\bid="(b\d+)"', report.get("html") or ""))
+    evidence = {}
+    blocks = []
+    for block_id in ids:
+        if block_id not in anchors:
+            continue
+        block = source[int(block_id[1:])]
+        text = visible_fragments(block)
+        if caption := printed_caption(block, str(rec.get("domain") or "")) if block.get("type") == "figure" else "":
+            text = [caption]
+        evidence[block_id] = {"block_id": block_id, "role": block.get("role") or block.get("type"), "fragments": text}
+        blocks.append({"block_id": block_id, "bbox_pt": [round(value * 0.75, 2) for value in anchors[block_id]], **block})
+    questions = [
+        {**question, "evidence": [evidence[block_id] for block_id in question["evidence_ids"]]}
+        for question in (rec.get("questions") or [])
+        if question.get("evidence_ids") and all(block_id in evidence for block_id in question["evidence_ids"])
+    ]
+    return blocks, questions
+
+
 def render_unit(
     rec: dict,
     *,
@@ -634,8 +802,9 @@ def render_unit(
     pools: dict[str, list[str]],
     nastaliq_cap: float,
     overlays: bool,
-    real_images: Any = None,
+    placements: tuple[Placement, ...] = (),
     clean_dir: Path | None = None,
+    draft_labels: bool = False,
 ) -> dict:
     unit_id = str(rec["unit_id"])
     domain = str(rec.get("domain") or "unknown")
@@ -646,6 +815,8 @@ def render_unit(
     weights = weights / weights.sum()
     size = sizes[int(rng.choice(len(sizes), p=weights))]
     template = tpl.template_for(domain)
+    if template == "letter" and domain == "administrative_letter":
+        rec = letter_blocks(rec)
     if domain == "financial_invoice" and rec.get("document_variant") == designs.RECEIPT:
         template = designs.RECEIPT
     formats = cfg["proposed"].get("document_formats", {}).get(template, {})
@@ -664,20 +835,26 @@ def render_unit(
         base_columns=tpl.TEMPLATE_COLUMNS.get(template, 1),
         cfg=cfg,
     )
-    design: dict[str, Any] = {}
+    if 1 <= int(rec.get("columns") or 0) <= 3:
+        page_style = replace(page_style, columns=int(rec["columns"]))
+    design: dict[str, Any] = stationery_for(rec, template, out_dir, seed) if domain == "administrative_letter" or template in {designs.INVOICE, designs.RECEIPT} else {}
     if template in designs.DESIGNED_TEMPLATES:
         design_rng = _rng_for("design", unit_id, seed)
         width, height = tpl.page_dimensions_pt(size)
+        unit_number = unit_id.rsplit("_", 1)[-1]
+        design_variant = (int(unit_number) + seed) % designs.DISPLAY_LAYOUT_COUNT if unit_number.isdigit() else int(design_rng.integers(designs.DISPLAY_LAYOUT_COUNT))
         design = designs.choose_design(
             template,
-            variant=page_style.variant,
+            variant=design_variant,
             palette=int(design_rng.integers(len(designs.PALETTES))),
             width=width,
             height=height,
-        )
+        ) | design
         page_style = replace(
-            page_style, columns=1, border=0, font_style="normal", font_weight=400
+            page_style, columns=1, border=0, font_style="normal", font_weight=400,
         )
+        if template in {designs.POSTER, designs.WEBSITE}:
+            page_style = replace(page_style, variant=design_variant)
         if template == designs.POSTER:
             body_pool = pools.get(fnt.FALLBACK_ROLE) or [family]
             family = body_pool[int(design_rng.integers(len(body_pool)))]
@@ -714,7 +891,7 @@ def render_unit(
                 design["emoji_sha256"] = ri.sha256_file(path)
     signature_src, signature_pct, signature_record = signature_for(
         domain, unit_id, seed, cfg, out_dir
-    )
+    ) if not design.get("stamp") else (None, 0.0, None)
     # The ladder owns font size, margin and figure scale (D45); the config range is the
     # envelope the ladder must stay inside, checked by validate_rendering_config.
     pdf_bytes, geometry, counts, fig_report = fit_one_page(
@@ -732,11 +909,11 @@ def render_unit(
             "style_figure_scale": page_style.figure_scale,
             "margin_scale": float(formats.get("margin_scale", 1.0)),
             "height_growth": float(formats.get("height_growth", 1.0)),
-            "dpi": dpi,
+            "minimum_fill": cfg["proposed"]["proportions"].get("minimum_content_fill", 0.60),
             "signature_src": signature_src,
             "signature_width_pct": signature_pct,
         },
-        real_images=real_images,
+        placements=placements,
     )
     size_used = str(geometry["page"])
     fit_pt = float(geometry["fit_font_pt"])
@@ -826,6 +1003,10 @@ def render_unit(
             "spilled_pages": spilled,
             "fit_attempts": attempts,
             "figure_scale": float(geometry["figure_scale"]),
+            "occupied_fraction": geometry.get("occupied_fraction"),
+            "initial_occupied_fraction": geometry.get("initial_occupied_fraction"),
+            "fill_attempts": geometry.get("fill_attempts", 0),
+            "needs_more_text": geometry.get("needs_more_text", False),
         },
         typography={
             "family": family,
@@ -848,7 +1029,8 @@ def render_unit(
             # must not be used as a rendering check (D59); `page_words` counts the
             # fields the page actually carries.
             "words": int(rec.get("words") or 0),
-            "page_words": page_words(rec),
+            "page_words": page_words(rec, include_figure_captions=False),
+            "figure_captions_visible": any(item["caption_visible"] for item in fig_report.get("details", [])),
             "blocks": len(rec.get("blocks") or []),
             "image_topic": rec.get("image_topic"),
             "document_variant": rec.get("document_variant"),
@@ -857,6 +1039,9 @@ def render_unit(
             # photograph, a drawn illustration, both, or nothing (D40/D69).
             "figure_source": str(fig_report["source"]),
             "figure_kinds": list(fig_report["kinds"]),
+            "figures": fig_report.get("details", []),
+            "formulas": fig_report.get("formulas", []),
+            "invalid_formulas": fig_report.get("invalid_formulas", []),
             # A `real_source` claim is checkable only if the licence and the
             # attribution sidecar travel with the page.
             "figure_real": int(fig_report["real"]),
@@ -867,6 +1052,8 @@ def render_unit(
                 {img.licence for img in fig_report.get("credits") or []}
             ),
             "signature": signature_record,
+            "stamp": design.get("stamp"),
+            "logo_sha256": design.get("logo_sha256"),
             "render_counts": counts,
         },
         image={"colour": mode},
@@ -883,6 +1070,7 @@ def render_unit(
         )
         for condition in conditions
     ]
+    visible_blocks, questions = rendered_labels(rec, fig_report)
     out: dict[str, Any] = {
         "unit_id": unit_id,
         "domain": domain,
@@ -904,6 +1092,10 @@ def render_unit(
         "figure_scale": float(geometry["figure_scale"]),
         "colour": mode,
         "fit_attempts": attempts,
+        "occupied_fraction": geometry.get("occupied_fraction"),
+        "initial_occupied_fraction": geometry.get("initial_occupied_fraction"),
+        "fill_attempts": geometry.get("fill_attempts", 0),
+        "needs_more_text": geometry.get("needs_more_text", False),
         "spilled_pages": spilled,
         "render_errors": list(geometry.get("render_errors") or []),
         "figure_slots": int(fig_report["slots"]),
@@ -920,7 +1112,21 @@ def render_unit(
         if signature_record
         else None,
         "recipes": recipes,
+        "questions": questions,
     }
+    if draft_labels and not spilled:
+        text_blocks = []
+        for block in visible_blocks:
+            if block.get("type") != "figure":
+                text_blocks.append(block)
+            elif caption := printed_caption(block, domain):
+                text_blocks.append({"type": "paragraph", "text": caption})
+        out["draft_labels"] = {
+            "unit_id": unit_id, "domain": domain, "review_status": "machine_proposed",
+            "content_origin": page["provenance"]["content_origin"],
+            "images": {}, "markdown": flatten_markdown(text_blocks),
+            "blocks": visible_blocks, "questions": questions,
+        }
     if overlays:
         lines, paras, boxes, tables = boxes_from_pdf(pdf_path, dpi)
         overlay_path = out_dir / "overlays" / f"{unit_id}_p0.png"
@@ -1165,6 +1371,35 @@ def reverse_pages(rows: list[dict], splits: dict[str, str], seed: int) -> dict[s
     return backs
 
 
+def render_job(job: tuple[dict, tuple[Placement, ...]], **options: Any) -> dict:
+    record, placements = job
+    return render_unit(record, placements=placements, **options)
+
+
+def augment_job(job: tuple[dict, dict | None], *, conditions: list[str], paired: list[str],
+                out_dir: Path, cfg: dict, seed: int, clean_dir: Path) -> list[dict]:
+    row, back = job
+    recipes = {recipe["condition"]: recipe for recipe in row["recipes"]}
+    if paired and "P0" in recipes:
+        clean = recipes["P0"]
+        base = aug.load_image(clean_dir / clean["image"]["file"])
+        for condition in paired:
+            recipes[condition] = write_condition(
+                base, clean, out_dir=out_dir, condition=condition, cfg=cfg,
+                seed=seed, clean_dir=clean_dir, back=back,
+            )
+    return [recipes[condition] for condition in conditions if condition in recipes]
+
+
+def map_jobs(executor: ProcessPoolExecutor | None, function: Any, jobs: Any) -> Any:
+    if executor is None:
+        yield from map(function, jobs)
+        return
+    iterator = iter(jobs)
+    while batch := list(islice(iterator, 64)):
+        yield from executor.map(function, batch)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", required=True, help="merged run directory")
@@ -1183,29 +1418,41 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--dpi", type=int, default=None, help="default: fixed.dpi_render")
     ap.add_argument("--overlays", action="store_true")
+    ap.add_argument("--jobs", type=int, default=1, help="number of CPU render processes")
+    ap.add_argument("--draft-labels", action="store_true", help="export visible blocks, Markdown and draft VQA to JSONL")
+    ap.add_argument("--figure-rate", type=float, help="target share of documents with a figure")
     ap.add_argument(
         "--real-images",
         default=None,
         help=(
             "directory holding a real-image manifest.json (scripts/fetch_real_images.py). "
             "Slots with a sourced image are drawn from it and recorded as real_source; "
-            "slots without one are left empty. Never falls back to a drawing (D40/D69)."
+            "photographic slots without a usable source are omitted."
         ),
+    )
+    ap.add_argument(
+        "--image-matches", type=Path, help="semantic rankings from index_real_images.py match"
     )
     ap.add_argument(
         "--require-approved",
         action="store_true",
         help=(
             "only use real images a human has cleared (curator_approved, D67). "
-            "An unapproved image is dropped, so its slot holds whatever the domain's "
-            "kind allows instead -- a drawn stand-in, labelled generated_illustration, "
-            "or nothing at all -- and never a photograph that has not been reviewed."
+            "Photographic slots without a usable match are omitted."
         ),
     )
     ap.add_argument("--allow-proposed", action="store_true")
     args = ap.parse_args(argv)
 
     cfg = load_config()
+    figure_rate = (args.figure_rate if args.figure_rate is not None
+                   else float(cfg["proposed"]["figures"]["coverage_target"]))
+    if not 0 <= figure_rate <= 1:
+        ap.error("--figure-rate must be between 0 and 1")
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    if args.image_matches and not args.real_images:
+        ap.error("--image-matches requires --real-images")
     status = str(cfg.get("status") or "unknown")
     if status != "approved" and not args.allow_proposed:
         print(
@@ -1317,10 +1564,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if real_images.count == 0:
                 print(
-                    "no curator-approved real images remain; no slot will be filled from "
-                    "this manifest. Each slot then holds its generated stand-in (recorded "
-                    "as generated_illustration) or stays empty -- never an unreviewed "
-                    "photograph, and never a drawing recorded as real_source",
+                    "No curator-approved real images remain.",
                     file=sys.stderr,
                 )
         elif real_images.unapproved():
@@ -1354,6 +1598,16 @@ def main(argv: list[str] | None = None) -> int:
             f"from {real_images.source}",
             file=sys.stderr,
         )
+    image_matches = (
+        json.loads(args.image_matches.read_text(encoding="utf-8"))
+        if args.image_matches else {}
+    )
+    figure_target = round(len(units) * figure_rate)
+    placements = plan_figures(
+        units, target=figure_target, seed=args.seed, manifest=real_images,
+        matches=image_matches.get("matches") or {},
+    )
+    print(f"figure plan: {len(placements)}/{figure_target} documents")
     profiles = cfg["proposed"]["profiles"]
     paired = [
         c
@@ -1365,22 +1619,17 @@ def main(argv: list[str] | None = None) -> int:
         initial_conditions.insert(0, "P0")
 
     rows: list[dict] = []
-    with TemporaryDirectory(prefix=".p0-", dir=out_dir) as temporary:
+    with ExitStack() as resources:
+        temporary = resources.enter_context(TemporaryDirectory(prefix=".p0-", dir=out_dir))
+        executor = resources.enter_context(ProcessPoolExecutor(max_workers=args.jobs)) if args.jobs > 1 else None
         clean_dir = out_dir / "pages" / "P0" if "P0" in conditions else Path(temporary)
-        for n, rec in enumerate(units, start=1):
-            row = render_unit(
-                rec,
-                out_dir=out_dir,
-                cfg=cfg,
-                conditions=initial_conditions,
-                seed=args.seed,
-                dpi=dpi,
-                pools=pools,
-                nastaliq_cap=nastaliq_cap,
-                overlays=args.overlays,
-                real_images=real_images,
-                clean_dir=clean_dir,
-            )
+        do_render = partial(
+            render_job, out_dir=out_dir, cfg=cfg, conditions=initial_conditions,
+            seed=args.seed, dpi=dpi, pools=pools, nastaliq_cap=nastaliq_cap,
+            overlays=args.overlays, clean_dir=clean_dir, draft_labels=args.draft_labels,
+        )
+        jobs = ((rec, placements.get(str(rec["unit_id"]), ())) for rec in units)
+        for n, row in enumerate(map_jobs(executor, do_render, jobs), start=1):
             rows.append(row)
             if row.get("render_failed"):
                 print(
@@ -1396,37 +1645,49 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[{n}/{len(units)}] {row['unit_id']:<28} {row['domain']:<20} "
                 f"{row['size']:<13}{promoted:<13} {row['style_instance']:<18} pt={row['font_pt']:<5} "
-                f"fig={row['figure_slots']}{flag}"
+                f"fig={row['figure_files']}{flag}", flush=True,
             )
 
         backs = reverse_pages(rows, splits, args.seed) if paired else {}
-        for row in rows:
-            recipes = {r["condition"]: r for r in row["recipes"]}
-            if paired and "P0" in recipes:
-                clean = recipes["P0"]
-                base = aug.load_image(clean_dir / clean["image"]["file"])
-                print(f"reverse-page profiles: {row['unit_id']}", flush=True)
-                for condition in paired:
-                    recipes[condition] = write_condition(
-                        base,
-                        clean,
-                        out_dir=out_dir,
-                        condition=condition,
-                        cfg=cfg,
-                        seed=args.seed,
-                        clean_dir=clean_dir,
-                        back=backs.get(row["unit_id"]),
-                    )
-            row["recipes"] = [recipes[c] for c in conditions if c in recipes]
+        do_augment = partial(augment_job, conditions=conditions, paired=paired,
+                             out_dir=out_dir, cfg=cfg, seed=args.seed, clean_dir=clean_dir)
+        if paired:
+            print(f"simulating paired art for {len(rows)} pages", flush=True)
+        aug_jobs = ((row, backs.get(row["unit_id"])) for row in rows)
+        for row, recipes in zip(rows, map_jobs(executor, do_augment, aug_jobs), strict=True):
+            row["recipes"] = recipes
+
+    underfilled = [row for row in rows if row.get("needs_more_text")]
+    needs_text = [row for row in underfilled if row["domain"] in REFILL_DOMAINS]
+    with (out_dir / "needs-more-text.jsonl").open("w", encoding="utf-8") as handle:
+        for row in needs_text:
+            fields = {key: row[key] for key in ("unit_id", "domain", "occupied_fraction")}
+            handle.write(json.dumps(fields, ensure_ascii=False) + "\n")
+    if args.draft_labels:
+        with (out_dir / "draft-labels.jsonl").open("w", encoding="utf-8") as handle:
+            for row in rows:
+                if draft := row.pop("draft_labels", None):
+                    draft["images"] = {
+                        recipe["condition"]: f"pages/{recipe['condition']}/{recipe['image']['file']}"
+                        for recipe in row["recipes"] if recipe["validation"].get("ok")
+                    }
+                    if draft["images"]:
+                        handle.write(json.dumps(draft, ensure_ascii=False) + "\n")
     recipe_lines = [json.dumps(recipe) for row in rows for recipe in row["recipes"]]
 
     (out_dir / "recipes.jsonl").write_text(
         "\n".join(recipe_lines) + "\n", encoding="utf-8"
     )
+    figure_documents = sum(r["figure_source"] != "none" for r in rows)
     manifest = {
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "run": str(args.run),
         "real_images": real_images_record,
+        "image_matching": {
+            "model": image_matches.get("model"),
+            "matches_sha256": ri.sha256_file(args.image_matches),
+            "minimum_score": image_matches.get("minimum_score"),
+        } if args.image_matches else None,
         "rendering_config": str(config_path().relative_to(ROOT)),
         "rendering_config_status": status,
         "purpose": "review" if args.allow_proposed else "standard",
@@ -1436,6 +1697,7 @@ def main(argv: list[str] | None = None) -> int:
         "conditions": conditions,
         "seed": args.seed,
         "dpi": dpi,
+        "jobs": args.jobs,
         "units": len(units),
         "manual_source_domains": sorted(manual),
         "reverse_page_source": {
@@ -1453,7 +1715,26 @@ def main(argv: list[str] | None = None) -> int:
         "validation_failed": sum(
             1 for r in rows for rec in r["recipes"] if not rec["validation"].get("ok")
         ),
+        "content_fit": {
+            "target": cfg["proposed"]["proportions"].get("minimum_content_fill", 0.60),
+            "refit_documents": sum(bool(row.get("fill_attempts")) for row in rows),
+            "underfilled_documents": len(underfilled),
+            "needs_more_text": len(needs_text),
+            "queue": "needs-more-text.jsonl",
+        },
+        "draft_vqa_questions": sum(len(row.get("questions") or []) for row in rows),
+        "draft_labels": "draft-labels.jsonl" if args.draft_labels else None,
         "severity_variation": severity_variation(recipe_lines),
+        "figure_coverage": {
+            "target_share": figure_rate,
+            "target_documents": figure_target,
+            "planned_documents": len(placements),
+            "documents_with_figure": figure_documents,
+            "figures": sum(row["figure_files"] for row in rows),
+            "multi_figure_documents": sum(row["figure_files"] > 1 for row in rows),
+            "share": figure_documents / len(units),
+            "shortfall": max(0, figure_target - figure_documents),
+        },
         "figure_source_census": figure_source_census(recipe_lines),
         "page_geometry_and_style": style_census(rows, recipe_lines),
         "layout_families": family_census(rows, BENCHMARK_CONFIG),

@@ -304,9 +304,11 @@ def main() -> int:
     rep.check(
         0.0 < fa_min < fa_max < 1.0, f"figure area share is plausible ({fa_min}-{fa_max})"
     )
+    widths = props.get("figure_width_pct") or {}
     rep.check(
-        props.get("inline_figure_width_pct") == tpl.INLINE_FIGURE_WIDTH_PERCENT,
-        "the inline figure width cap matches the stylesheet",
+        tuple(widths.get("single_column") or ()) == tpl.SINGLE_COLUMN_FIGURE_PCT
+        and tuple(widths.get("multi_column") or ()) == tpl.MULTI_COLUMN_FIGURE_PCT,
+        "column-relative figure widths match the renderer",
     )
     document_formats = proposed.get("document_formats") or {}
     for name, document in document_formats.items():
@@ -331,8 +333,8 @@ def main() -> int:
     )
     rep.check(
         proposed.get("figures", {}).get("text_inside_images")
-        == "latin_and_numerals_only",
-        "no shaping-dependent Persian text inside bitmaps",
+        == "shaped_persian_and_numbers",
+        "figures use shaped Persian labels and numeric values",
     )
     rep.check(
         proposed.get("figures", {}).get("source") == "generated_illustration",
@@ -554,6 +556,19 @@ def main() -> int:
         if float(s.get("probability", 0)) == 1.0
     ]
     rep.check(len(always) >= 2, f"P1a has always-on baseline effects ({always})")
+    p1a_effects = {
+        s["name"]: s["params"] for s in profiles.get("P1a", {}).get("effects", [])
+    }
+    dot_range = p1a_effects.get("speckle", {}).get("count") or []
+    rep.check(
+        len(dot_range) == 2
+        and 0 <= dot_range[0] <= dot_range[1] <= aug.MAX_DOTS_PER_PAGE,
+        "P1a sets a whole-page dust count within the renderer's cap",
+    )
+    rep.check(
+        p1a_effects.get("aging", {}).get("stain_count") == [0, 0],
+        "P1a aging adds color and fade without additional spots",
+    )
 
     # ---- page-style variation, signatures, assets ------------------------ #
     print("\npage-style variation, signatures, assets")

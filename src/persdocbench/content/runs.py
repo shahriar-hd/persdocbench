@@ -43,8 +43,9 @@ def run_records(run: Path) -> dict[str, dict[str, Any]]:
     """Accepted records of a run, keyed by ``unit_id`` (first occurrence wins)."""
     out: dict[str, dict[str, Any]] = {}
     for path in shard_paths(run):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                out.setdefault(str(rec["unit_id"]), rec)
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    rec = json.loads(line)
+                    out.setdefault(str(rec["unit_id"]), rec)
     return out

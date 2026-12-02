@@ -125,6 +125,7 @@ def _worker_cmd(args: argparse.Namespace, index: int, run_dir: Path) -> list[str
         str(run_dir),
     ]
     cmd += ["--format", args.format]
+    cmd += ["--profile", args.profile]
     if args.rpm:
         cmd += ["--rpm", str(args.rpm)]
     if args.resume:
@@ -135,6 +136,10 @@ def _worker_cmd(args: argparse.Namespace, index: int, run_dir: Path) -> list[str
         cmd += ["--subject-field", f]
     if args.register:
         cmd += ["--register", args.register]
+    if args.figure_rate is not None:
+        cmd += ["--figure-rate", str(args.figure_rate)]
+    if args.figure_kind:
+        cmd += ["--figure-kind", args.figure_kind]
     return cmd
 
 
@@ -332,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--domain", action="append")
     ap.add_argument("--subject-field", action="append")
     ap.add_argument("--register", default=None)
+    ap.add_argument("--figure-rate", type=float)
+    ap.add_argument("--figure-kind", choices=("photo", "bar", "line", "diagram", "flowchart"))
+    ap.add_argument("--profile", choices=("benchmark", "training"), default="benchmark")
     ap.add_argument("--tail", type=int, default=30)
     args = ap.parse_args(argv)
 

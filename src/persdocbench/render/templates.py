@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from html import escape
 from typing import Any
+
+from persdocbench.content.blocks import strip_inline_figure_markup
 
 from . import designs
 
@@ -183,14 +186,25 @@ def _field_html(block: dict[str, Any], cls: str) -> str:
     return f'<div class="{cls}">{rows}</div>'
 
 
-def _figure_html(block: dict[str, Any], cls: str, src: str | None) -> str:
-    caption = str(block.get("caption") or block.get("text") or "").strip()
-    if src:
-        img = f'<img src="{escape(src, quote=True)}" alt="">'
-    else:
-        img = '<div class="figbox"></div>'
-    cap = f'<div class="figcaption">{escape(caption)}</div>' if caption else ""
-    return f'<div class="{cls}">{img}{cap}</div>'
+@dataclass(frozen=True)
+class FigureDisplay:
+    src: str
+    width_pt: float
+    placement: str
+    side: str
+    caption: str = ""
+
+
+def _figure_html(cls: str, src: FigureDisplay | str | None) -> str:
+    if isinstance(src, FigureDisplay):
+        caption = f'<figcaption class="figcaption">{escape(src.caption)}</figcaption>' if src.caption else ""
+        return (
+            f'<figure class="{cls} figure-{src.placement} figure-{src.side}" '
+            f'style="--figure-width:{src.width_pt:.2f}pt">'
+            f'<img src="{escape(src.src, quote=True)}" alt="">{caption}</figure>'
+        )
+    img = f'<img src="{escape(src, quote=True)}" alt="">' if src else '<div class="figbox"></div>'
+    return f'<div class="{cls}">{img}</div>'
 
 
 def _inject_id(html: str, block_id: str) -> str:
@@ -217,10 +231,12 @@ def render_blocks(
     blocks: list[dict[str, Any]],
     *,
     figure_src: Any = None,
+    formula_src: Any = None,
     skip: list[str] | None = None,
     block_ids: bool = False,
     template: str = "",
     design: Mapping[str, Any] | None = None,
+    omit_missing_figures: bool = False,
 ) -> tuple[str, dict[str, int]]:
     """Render blocks to an HTML body.
 
@@ -236,12 +252,24 @@ def render_blocks(
     n_ids = 0
     for index, block in enumerate(blocks):
         btype = str(block.get("type") or "paragraph")
+        text = block.get("text")
+        if btype != "figure" and isinstance(text, str):
+            cleaned = strip_inline_figure_markup(text)
+            if cleaned != text:
+                block = {**block, "text": cleaned}
         cls = _class_for(block)
         html = ""
         if btype == "table":
             html = _table_html(block)
         elif btype == "figure":
-            html = _figure_html(block, cls, figure_src(block) if figure_src else None)
+            src = figure_src(block) if figure_src else None
+            if src or not omit_missing_figures:
+                html = _figure_html(cls, src)
+        elif btype == "formula":
+            formula = formula_src(block) if formula_src else None
+            if formula:
+                url, width = formula
+                html = f'<div class="formula {cls}" dir="ltr"><img src="{escape(url, quote=True)}" style="width:{width:.2f}pt" alt="{escape(str(block["latex"]), quote=True)}"></div>'
         elif btype == "dialogue":
             html = _dialogue_html(block, cls)
         elif btype == "field":
@@ -284,6 +312,8 @@ def render_blocks(
         counts["block_ids"] = n_ids
     if template in designs.DESIGNED_TEMPLATES:
         return designs.compose(parts, template, design or {}), counts
+    if template == "letter" and design:
+        return designs.compose_letter(parts, design), counts
     return "\n".join(html for _, _, html in parts), counts
 
 
@@ -311,6 +341,23 @@ table.data th { background: #ececec; font-weight: bold; }
 .fvalue { border-bottom: 0.4pt dotted #888; flex: 1; }
 .figure { margin: 6pt 0; text-align: center; page-break-inside: avoid; }
 .figure img { width: auto; height: auto; }
+figure.figure { width: var(--figure-width); max-width: 100%; margin: 5pt auto;
+                 text-align: center; break-inside: avoid; line-height: 1.25; }
+figure.figure img { display: block; width: 100%; }
+figure.figure-inline.figure-right, figure.figure-top_bottom.figure-right { margin-right: 0; }
+figure.figure-inline.figure-left, figure.figure-top_bottom.figure-left { margin-left: 0; }
+figure.figure-top_bottom { clear: both; margin-block: 8pt; }
+figure.figure-square, figure.figure-tight, figure.figure-through { margin: 3pt 7pt 5pt; }
+figure.figure-square.figure-right, figure.figure-tight.figure-right, figure.figure-through.figure-right { float: right; margin-right: 0; }
+figure.figure-square.figure-left, figure.figure-tight.figure-left, figure.figure-through.figure-left { float: left; margin-left: 0; }
+figure.figure-tight { margin-inline: 3pt; }
+figure.figure-through { margin-inline: 1pt; }
+@media screen {
+  figure.figure-tight { shape-outside: margin-box; shape-margin: 3pt; }
+  figure.figure-through { shape-outside: inset(1pt round 6pt); shape-margin: 1pt; }
+}
+.formula { margin: 6pt 0; text-align: center; break-inside: avoid; }
+.formula img { max-width: 100%; height: auto; }
 .signature-img { margin: 10pt 0 2pt 0; page-break-inside: avoid; }
 .signature-img img { max-width: 100%; height: auto; }
 .figbox { width: 40%; height: 28mm; margin: auto; border: 0.5pt dashed #999; background: #f6f6f6; }
@@ -338,7 +385,6 @@ TEMPLATES: dict[str, str] = {
     .doc-subtitle { text-align: center; }
     .abstract { border: 0.5pt solid #666; padding: 5pt 7pt; margin: 6pt 0; background: #fafafa; }
     .body-columns { column-count: 2; column-gap: 7mm; column-rule: 0.3pt solid #ddd; }
-    .figure { column-span: all; }
     """,
     "letter": """
     .letterhead { border-bottom: 1.2pt solid #222; padding-bottom: 3pt; margin-bottom: 6pt;
@@ -369,7 +415,6 @@ TEMPLATES: dict[str, str] = {
     .masthead .doc-title { font-size: 1.8em; }
     .rule { border-top: 0.5pt solid #666; margin: 3pt 0 5pt; }
     .columns { column-count: 3; column-gap: 6mm; column-rule: 0.3pt solid #ccc; }
-    .figure { column-span: all; }
     .byline { font-size: 0.85em; color: #444; border-bottom: 0.4pt solid #ccc; margin-bottom: 4pt; }
     """,
     "magazine_feature": """
@@ -399,8 +444,7 @@ TEMPLATES: dict[str, str] = {
     /* No image was sourced for this slot, and nothing is drawn in its place. The
        placeholder collapses to zero height with no border rather than the shared
        dashed box: a dashed frame is itself a piece of poster furniture, and the point
-       of this template is that synthetic poster/manga pages carry none. The caption,
-       if the block has one, is real content and still renders. */
+       of this template is that historical text samples carry no picture frame. */
     .figbox { height: 0; border: none; background: transparent; margin: 0; }
     """,
     "invoice_table": "",
@@ -474,6 +518,21 @@ DOMAIN_TEMPLATE: dict[str, str] = {
     "website": "web_page",
 }
 
+TRAINING_TEMPLATES = {
+    "book_textbook": "book_page", "business_report": "paper_two_column",
+    "reference_directory": "directory", "event_schedule": "schedule",
+    "restaurant_menu": "menu", "public_notice": "notice",
+    "product_catalog": "catalog", "historical_book": "historical_book",
+}
+TEMPLATES.update({
+    "directory": "table.data th { background:#e1e8eb; } td:first-child { font-weight:700; }",
+    "schedule": ".doc-title { border-bottom: 3pt solid #27525c; padding-bottom: 7pt; } table.data tbody tr:nth-child(2n) { background:#edf4f4; }",
+    "menu": "body { color:#36261d; } .doc-title { text-align:center; border-bottom:2pt double #734d30; padding:8pt; } table.data th { background:#f1e4cf; } table.data :is(th,td) { padding:6pt; border-inline:0; }",
+    "notice": ".doc-title { font-size: 2.2em; border-top:6pt solid #34464e; padding-block:10pt; } .role-access { background:#f2f4f2; padding:9pt; } .role-issuer { border-top:1pt solid #34464e; margin-top:10pt; }",
+    "catalog": ".doc-title { background:#233650; color:white; padding:12pt; } .role-entries { border-right:2pt solid #507293; padding-inline-start:8pt; } table.data th { background:#dae5f1; }",
+    "historical_book": "@page { background: #fffaf1; } .doc-title { text-align:center; border-bottom:2pt double #776445; padding-block:5pt; } .role-excerpt { text-indent:1em; } .role-notes { font-size:0.86em; }",
+})
+
 # Extra fragment for the two domains whose page furniture matters as much as prose.
 
 TEMPLATE_COLUMNS: dict[str, int] = {
@@ -511,6 +570,12 @@ TEMPLATE_LAYOUT: dict[str, str] = {
     "poster_display": "poster_layout",
     "text_sample": "single_column_letter",
     "web_page": "website_layout",
+    "directory": "table_dominant",
+    "schedule": "table_dominant",
+    "menu": "table_dominant",
+    "notice": "mixed_banner",
+    "catalog": "mixed_banner",
+    "historical_book": "book_page",
 }
 
 # The eleven names as the benchmark config spells them.
@@ -536,7 +601,7 @@ def layout_family(template: str) -> str:
 
 def template_for(domain: str) -> str:
     """Template name for a domain (unknown domains get the neutral letter layout)."""
-    return DOMAIN_TEMPLATE.get(domain, DEFAULT_TEMPLATE)
+    return DOMAIN_TEMPLATE.get(domain, TRAINING_TEMPLATES.get(domain, DEFAULT_TEMPLATE))
 
 
 #: Nominal page boxes in PostScript points (1 pt = 1/72 in). These are the sizes
@@ -594,7 +659,8 @@ def page_dimensions_pt(page: str) -> tuple[float, float]:
 # 0.42 of the content height is comfortably below the measured failure threshold (0.43-0.46)
 # and is expressed per page size and margin, so it moves with the sheet rather than the file.
 FIGURE_MAX_CONTENT_SHARE = 0.42
-INLINE_FIGURE_WIDTH_PERCENT = 40
+SINGLE_COLUMN_FIGURE_PCT = (30, 60)
+MULTI_COLUMN_FIGURE_PCT = (75, 100)
 
 
 def content_height_pt(page: str = "A4_portrait", margin_cm: float = 1.8) -> float:
@@ -619,6 +685,7 @@ def page_css(
     template: str = DEFAULT_TEMPLATE,
     style: Mapping[str, Any] | None = None,
     design: Mapping[str, Any] | None = None,
+    leading: float = 1.55,
 ) -> str:
     """Full stylesheet: page box + base rules + one template fragment.
 
@@ -657,11 +724,14 @@ def page_css(
             f"body {{ column-count: {columns}; column-gap: {gap:.1f}pt; "
             "column-rule: 0.3pt solid #dddddd; }"
         )
-    fig_cap = (
-        ".figure img, .signature-img img { max-height: "
-        f"{figure_max_height_pt(fig_key, margin_cm)}pt; }}"
-        f".figure img {{ max-width: {INLINE_FIGURE_WIDTH_PERCENT}%; }}"
-    )
+    stationery_css = ""
+    if template == "letter" and design:
+        letter_height = content_height_pt(fig_key, margin_cm) - (27 if border else 1)
+        stationery_css = f"""
+        .letter-document {{ min-height:{max(30, letter_height):.1f}pt;
+                            display:flex; flex-direction:column; justify-content:space-between; }}
+        """
+    fig_cap = f".figure img, .signature-img img {{ max-height: {figure_max_height_pt(fig_key, margin_cm)}pt; }}"
     screen = ""
     if template in designs.DESIGNED_TEMPLATES:
         width_pt, _ = page_dimensions_pt(fig_key)
@@ -672,7 +742,7 @@ def page_css(
     return f"""
     @page {{ size: {size_css}; margin: {margin_cm}cm; }}
     {BASE_CSS}
-    body {{ font-family: "{family}", serif; font-size: {font_pt}pt; line-height: 1.55;
+    body {{ font-family: "{family}", serif; font-size: {font_pt}pt; line-height: {leading};
             font-weight: {weight}; font-style: {font_style}; color: {colour}; }}
     .doc-title {{ font-size: {font_pt * 1.4:.1f}pt; }}
     .doc-subtitle {{ font-size: {font_pt * 1.05:.1f}pt; }}
@@ -684,6 +754,7 @@ def page_css(
     {fragment}
     {fig_cap}
     {designs.design_css(template, design or {})}
+    {stationery_css}
     {screen}
     """
 

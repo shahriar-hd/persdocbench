@@ -35,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from persdocbench.content.dispatcher import MalformedOutput
+from persdocbench.content.formulas import latex_fragment
 
 #: Block kinds the renderer understands. ``field`` is a label/value pair (forms),
 #: ``table`` a real table, ``figure`` an image placeholder, ``dialogue`` a set of
@@ -47,6 +48,7 @@ BLOCK_TYPES = (
     "list",
     "table",
     "figure",
+    "formula",
     "field",
     "dialogue",
 )
@@ -72,12 +74,23 @@ class Block:
     caption: str = ""
     label: str = ""
     value: str = ""
+    caption_en: str = ""
+    figure_kind: str = ""
+    description_en: str = ""
+    placement: str = ""
+    aspect: str = ""
+    caption_visible: bool = False
+    diagram: dict[str, Any] = field(default_factory=dict)
+    latex: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"type": self.type}
         if self.role:
             d["role"] = self.role
-        for key in ("text", "caption", "label", "value"):
+        for key in (
+            "text", "caption", "label", "value", "caption_en", "figure_kind",
+            "description_en", "placement", "aspect", "caption_visible", "diagram", "latex",
+        ):
             val = getattr(self, key)
             if val:
                 d[key] = val
@@ -227,6 +240,14 @@ def _block_from_mapping(raw: Mapping[str, Any]) -> Block:
         caption=_as_str(raw.get("caption")),
         label=_as_str(raw.get("label")),
         value=_as_str(raw.get("value")),
+        caption_en=_as_str(raw.get("caption_en")) if btype == "figure" else "",
+        figure_kind=_as_str(raw.get("figure_kind")).lower() if btype == "figure" else "",
+        description_en=_as_str(raw.get("description_en")) if btype == "figure" else "",
+        placement=_as_str(raw.get("placement")).lower() if btype == "figure" else "",
+        aspect=_as_str(raw.get("aspect")).lower() if btype == "figure" else "",
+        caption_visible=btype == "figure" and raw.get("caption_visible") is True,
+        diagram=raw["diagram"] if btype == "figure" and isinstance(raw.get("diagram"), dict) else {},
+        latex=latex_fragment(raw.get("latex")) if btype == "formula" else "",
     )
 
 
@@ -234,9 +255,22 @@ def _block_from_mapping(raw: Mapping[str, Any]) -> Block:
 #: content and the renderer turns it into a real image. A model that copies the marker
 #: back into a paragraph must not end up with the marker as visible page text (D54).
 _FIG_MARKER_RE = re.compile(r"\[FIG:\s*([^\]]*)\]")
+# Early runs sometimes retained our image instructions inside ordinary paragraphs.
+_INLINE_FIGURE_LABEL = re.compile(
+    r"(?<!\w)(?:کپشن|شرح تصویر|زیرنویس)\s*[:：]\s*"
+    r"[^\n]*?(?:[!?؟]|(?<!\d)\.|\.(?!\d)|(?=\n|$))"
+)
 #: "کپشن: ..." / "شرح تصویر: ..." glued to the sentence that follows the marker.
 _CAPTION_LABEL_RE = re.compile(r"^[\s.،؛:]*\s*(?:کپشن|شرح تصویر|زیرنویس)\s*[:：]\s*")
 _SENT_END_RE = re.compile(r"[.!؟?]")
+
+
+def strip_inline_figure_markup(text: str) -> str:
+    """Remove a legacy figure marker and its explicitly labelled caption from prose."""
+    if not _FIG_MARKER_RE.search(text):
+        return text
+    without_markers = _FIG_MARKER_RE.sub(" ", text)
+    return re.sub(r" {2,}", " ", _INLINE_FIGURE_LABEL.sub("", without_markers)).strip()
 
 
 def _has_content(b: Block) -> bool:
@@ -246,6 +280,10 @@ def _has_content(b: Block) -> bool:
         or b.caption.strip()
         or b.value.strip()
         or b.label.strip()
+        or b.description_en
+        or b.caption_en
+        or b.diagram
+        or b.latex
         or any(i.strip() for i in b.items)
         or any(h.strip() for h in b.header)
         or any(any(c.strip() for c in row) for row in b.rows)
@@ -263,7 +301,11 @@ def block_has_content(block: Block | Mapping[str, Any]) -> bool:
     return _has_content(b)
 
 
-def page_words(record_or_blocks: Mapping[str, Any] | Sequence[Any]) -> int:
+def page_words(
+    record_or_blocks: Mapping[str, Any] | Sequence[Any],
+    *,
+    include_figure_captions: bool = True,
+) -> int:
     """Words a reader can see on the page, counted from the stored blocks.
 
     The record's ``words`` field is **not** the page word count: it is measured on the
@@ -276,7 +318,8 @@ def page_words(record_or_blocks: Mapping[str, Any] | Sequence[Any]) -> int:
 
     This counts exactly the fields :func:`block_has_content` treats as content (text,
     caption, value, label, items, header, rows): the number a rendered page must reproduce
-    word for word.
+    word for word. Renderers that use figure descriptions only for sourcing set
+    `include_figure_captions=False`.
     """
     raw_blocks = (
         record_or_blocks.get("blocks") if isinstance(record_or_blocks, Mapping) else None
@@ -290,7 +333,9 @@ def page_words(record_or_blocks: Mapping[str, Any] | Sequence[Any]) -> int:
             b = _block_from_mapping(block)
         else:
             continue  # a bare string is not a block; never guess
-        text = b.text
+        if b.type == "figure" and not include_figure_captions:
+            continue
+        text = b.text if include_figure_captions else strip_inline_figure_markup(b.text)
         if b.type in {"list", "dialogue"} and b.items:
             # A list or a dialogue with items renders its own lead sentence *and* its items;
             # the text is not a fallback for the items in that case.
@@ -597,6 +642,8 @@ def flatten_text(blocks: Sequence[Block | dict[str, Any]]) -> str:
             parts.append("\n".join(rows))
         elif b.type == "figure":
             parts.append(f"[FIG: {b.caption or b.text}]")
+        elif b.type == "formula" and b.latex:
+            parts.append(b.latex)
         elif b.type == "field" and (b.label or b.value):
             parts.append(f"{b.label}: {b.value}".strip(": "))
     return "\n\n".join(p for p in parts if p).strip()
@@ -639,6 +686,8 @@ def flatten_markdown(blocks: Sequence[Block | dict[str, Any]]) -> str:
                 out.append("\n".join(lines))
         elif b.type == "figure":
             out.append(f"[FIG: {b.caption or b.text}]")
+        elif b.type == "formula" and b.latex:
+            out.append(f"$$\n{b.latex}\n$$")
         elif b.type == "field":
             out.append(f"{b.label}: {b.value}".strip(": "))
     return "\n\n".join(o for o in out if o).strip()
@@ -712,6 +761,9 @@ def decode(raw: str, labels: dict[str, str] | None = None) -> tuple[dict[str, An
             Block(type="subtitle", text=strip_role_labels(subtitle, labels)),
         )
     record = {
+        "title": next((b.text for b in blocks if b.type == "title" and b.text), ""),
+        "title_en": _as_str(payload.get("title_en")),
+        "questions": payload.get("questions"),
         "blocks": [b.to_dict() for b in blocks],
         "has_table": any(b.type == "table" and (b.header or b.rows) for b in blocks),
         "has_figure": any(b.type == "figure" for b in blocks),

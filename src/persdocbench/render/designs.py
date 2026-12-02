@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from html import escape
 from pathlib import Path
@@ -16,6 +17,9 @@ WEBSITE = "web_page"
 INVOICE = "invoice_table"
 RECEIPT = "roll_receipt"
 DESIGNED_TEMPLATES = {POSTER, WEBSITE, INVOICE, RECEIPT}
+POSTER_LAYOUTS = ("poster-vertical", "poster-art-split", "poster-gallery", "poster-art-first", "poster-banded", "poster-frame")
+WEBSITE_LAYOUTS = ("web-album", "web-product", "web-stack", "web-sidebar", "web-reverse", "web-feature-first")
+DISPLAY_LAYOUT_COUNT = 54
 
 # Name, pale background, gradient endpoint, ink and strong accent.
 PALETTES = (
@@ -29,14 +33,13 @@ PALETTES = (
 POSTER_CSS = """
 .design-poster { position: relative; padding: 3pt 0; }
 .poster-head { border-top: 1.5pt solid var(--accent); padding-top: 16pt; }
-.poster-head .doc-title { font-size: 3.5em; line-height: 1.06; margin: 4pt 0 7pt; }
+.poster-head .doc-title { font-size: var(--hero-type); line-height: 1.06; margin: 4pt 0 7pt; }
 .poster-head .doc-subtitle { color: var(--ink); font-size: 1.65em; line-height: 1.3; }
 .poster-mark { display: inline-block; width: 26pt; height: 26pt; padding: 5pt;
     background: var(--accent); border: 2pt solid white; border-radius: 50%; }
 .poster-mark img { width: 100%; height: auto; }
 .poster-pictures .figure { margin: 14pt 0 8pt; }
-.poster-pictures .figure img { max-width: 70%; border-radius: var(--radius); }
-.poster-pictures .figcaption { color: var(--ink); font-size: .85em; }
+.poster-pictures .figure img { border-radius: var(--radius); }
 .poster-copy { margin-top: 12pt; border-top: 1pt solid var(--accent); padding: 10pt 0 0; }
 .poster-copy .role-body_copy { color: var(--ink); text-align: start; font-size: 1.25em; }
 .poster-copy .role-event_details { font-size: 1.1em; }
@@ -46,11 +49,21 @@ POSTER_CSS = """
 .poster-copy .role-fine_print { font-size: .84em; text-align: start; margin-top: 5pt; }
 .poster-art-split .poster-hero { display: flex; gap: 14pt; align-items: center; }
 .poster-art-split .poster-head { flex: 1; min-width: 0; }
-.poster-art-split .poster-pictures { flex: 0 0 43%; min-width: 0; }
-.poster-art-split .poster-pictures .figure img { max-width: 100%; }
+.poster-art-split .poster-pictures { flex: 0 0 var(--hero-width); min-width: 0; }
 .poster-gallery .poster-head, .poster-gallery .poster-copy { text-align: center; }
 .poster-gallery .poster-copy .role-body_copy { text-align: center; }
 .poster-gallery .poster-head { border-top-style: double; }
+.poster-art-first .poster-hero { display: flex; flex-direction: column-reverse; }
+.poster-art-first .poster-head { margin-top: 9pt; }
+.poster-banded .poster-head { background: var(--accent); color:white; padding: 12pt 14pt; }
+.poster-banded .poster-head .doc-subtitle { color: white; }
+.poster-banded .poster-copy { background: var(--pale); padding-inline: 10pt; }
+.poster-frame { border: 1.2pt solid var(--accent); padding: 12pt; }
+.poster-frame .poster-head { border-top: 0; padding-top: 0; }
+.poster-copy-grid .poster-copy { display: grid; grid-template-columns: 5fr 3fr; gap: 4pt 10pt; }
+.poster-copy-grid .poster-copy .role-body_copy { grid-column: span 2; }
+.poster-copy-rail .poster-copy { width: 76%; margin-inline-start: auto; border-inline-end: 3pt solid var(--accent); padding-inline-end: 9pt; }
+.poster-hero { padding-block: var(--hero-pad); }
 """
 
 WEBSITE_CSS = """
@@ -61,16 +74,16 @@ WEBSITE_CSS = """
 .web-nav ul { display: flex; flex-wrap: wrap; gap: 6pt 13pt; list-style: none; }
 .web-nav li { margin: 0; border-bottom: 0.6pt solid #ffffff99; }
 .web-hero { background: linear-gradient(130deg,var(--pale),var(--wash));
-    padding: 17pt 14pt; border-radius: 0 0 var(--radius) var(--radius); }
-.web-hero .doc-title { color: var(--ink); font-size: 2.8em; line-height: 1.13; }
+    padding: var(--hero-pad) 14pt; border-radius: 0 0 var(--radius) var(--radius); }
+.web-hero .doc-title { color: var(--ink); font-size: var(--hero-type); line-height: 1.13; }
 .web-hero .doc-subtitle { color: var(--accent); font-size: 1.24em; }
 .web-hero .para { text-align: start; }
-.web-hero .figure img { border-radius: var(--radius); max-height: 112pt; }
-.web-product .web-hero { display: flex; align-items: center; gap: 13pt; }
+.web-hero .figure img { border-radius: var(--radius); }
+:is(.web-product, .web-reverse) .web-hero { display: flex; align-items: center; gap: 13pt; }
+.web-reverse .web-hero { flex-direction: row-reverse; }
 .web-product .web-intro { flex: 1; min-width: 0; }
-.web-product .web-photos { flex: 0 0 39%; min-width: 0; }
-.web-product .web-photos .figure img { max-width: 100%; max-height: 140pt; }
-.web-features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+:is(.web-product, .web-reverse) .web-photos { flex: 0 0 var(--hero-width); min-width: 0; }
+.web-features { display: grid; grid-template-columns: repeat(var(--grid-count), minmax(0, 1fr));
     gap: 7pt; margin: 10pt 0; }
 .web-card { box-sizing: border-box; min-width: 0; padding: 7pt;
     border: 0.8pt solid var(--wash); border-top: 3pt solid var(--accent);
@@ -82,9 +95,14 @@ WEBSITE_CSS = """
     border-inline-start: 1.5pt solid var(--accent); }
 .web-footer { background: var(--ink); color: white; padding: 7pt 13pt; }
 .web-footer p { margin: 0; }
-.web-stack .web-features { grid-template-columns: minmax(0, 1fr); }
-.web-stack .web-hero .figure img { max-height: 88pt; }
+.web-stack .web-hero { border-inline-start: 8pt solid var(--accent); background: var(--pale); }
 .web-stack .web-details { display: block; }
+.web-sidebar { display:grid; grid-template-columns: 1fr 3fr; gap: 9pt; }
+.web-sidebar .web-nav { grid-column: 1; grid-row: 1 / span 2; }
+.web-sidebar .web-nav ul { display:block; }
+.web-sidebar .web-hero, .web-sidebar .web-features { grid-column:2; }
+.web-sidebar .web-details, .web-sidebar .web-footer { grid-column:span 2; }
+.web-feature-first .web-hero { border: 1pt solid var(--wash); background:white; }
 @media screen and (max-width: 520px) {
   .web-product .web-hero, .web-details { display: block; }
   .web-features { grid-template-columns: minmax(0, 1fr); }
@@ -96,6 +114,10 @@ INVOICE_CSS = """
     border-bottom: 0.6pt solid var(--accent); padding: 8pt 10pt; }
 .invoice-head .doc-title { color: var(--ink); font-size: 2em; font-weight: 700; }
 .invoice-head .doc-subtitle { color: var(--accent); margin-bottom: 0; }
+.invoice-brand { display:flex; align-items:center; gap:9pt; }
+.invoice-brand img { width:32pt; height:auto; }
+.receipt .invoice-brand { justify-content:center; }
+.receipt .invoice-brand img { width:24pt; }
 .invoice-parties { display: flex; gap: 7pt; margin: 7pt 0; }
 .invoice-parties > section { flex: 1; padding: 5pt 7pt; border: 0.6pt solid var(--wash); }
 .invoice-meta { padding: 2pt 6pt; background: var(--pale); }
@@ -117,6 +139,22 @@ INVOICE_CSS = """
 .invoice-signatures ul { display: flex; padding: 0; list-style: none; gap: 8pt; }
 .invoice-signatures li { flex: 1; border: 0.6pt dashed var(--accent); text-align: center;
     min-height: 29pt; padding: 4pt; }
+.invoice-signatures .holder-stamp { display:block; width:42pt; height:auto; margin:2pt auto 0; }
+"""
+
+LETTER_CSS = """
+.letter-head { display:flex; align-items:center; gap:9pt; border-bottom:1.2pt solid #425d6c;
+   padding: 2pt 5pt 6pt; margin-bottom: 9pt; font-weight:700; }
+.letter-head p, .letter-footer p { margin:0; text-align:inherit; }
+.letter-head img { width:26pt; height:auto; }
+.letter-centered .letter-head { justify-content:center; }
+.letter-reverse .letter-head { flex-direction:row-reverse; }
+.letter-banded .letter-head { background:#e6eef2; border-bottom-width:3pt; }
+.letter-meta { display:grid; grid-template-columns: 1fr 1fr; gap:2pt 7pt; margin-block:5pt; }
+.letter-meta .role-subject { grid-column:span 2; font-weight:700; }
+.letter-signoff { display:flex; justify-content:space-between; align-items:center; break-inside:avoid; }
+.letter-signoff .holder-stamp { width:50pt; height:auto; }
+.letter-footer { border-top:0.7pt solid #63747b; margin-top:13pt; padding:4pt 5pt; font-size:.82em; }
 """
 
 RECEIPT_CSS = """
@@ -141,13 +179,10 @@ def choose_design(
     template: str, *, variant: int, palette: int, width: float, height: float
 ) -> dict[str, str]:
     name, pale, wash, ink, accent = PALETTES[palette % len(PALETTES)]
+    family, geometry, arrangement = variant % 6, (variant // 6) % 3, (variant // 18) % 3
     layout = {
-        POSTER: "poster-art-split"
-        if width > height
-        else ("poster-gallery" if variant % 2 else "poster-vertical"),
-        WEBSITE: "web-stack"
-        if width < 400
-        else ("web-product" if variant % 2 else "web-album"),
+        POSTER: POSTER_LAYOUTS[family],
+        WEBSITE: WEBSITE_LAYOUTS[family],
         INVOICE: "invoice-sheet",
         RECEIPT: "receipt",
     }[template]
@@ -159,6 +194,16 @@ def choose_design(
             "#161616",
             "#262626",
         )
+    classes = (
+        ("poster-copy-stack", "poster-copy-grid", "poster-copy-rail")[arrangement]
+        if template == POSTER else ""
+    )
+    hero_width = (35, 44, 53)[geometry]
+    type_scale = (2.7, 3.2, 3.7)[geometry] if template == POSTER else (2.1, 2.5, 2.9)[geometry]
+    if width < 400:
+        type_scale -= 0.25
+    if width > height and template == POSTER:
+        type_scale -= 0.20
     return {
         "layout": layout,
         "theme": name,
@@ -167,10 +212,18 @@ def choose_design(
         "ink": ink,
         "accent": accent,
         "radius": ("3pt", "8pt", "15pt", "0pt")[variant % 4],
+        "layout_id": f"{layout}-{geometry + 1}-{arrangement + 1}",
+        "classes": classes,
+        "hero-width": f"{hero_width}%",
+        "hero-type": f"{type_scale:.2f}em",
+        "hero-pad": ("6pt", "12pt", "18pt")[geometry],
+        "grid-count": str(arrangement + 1),
     }
 
 
 def design_css(template: str, style: Mapping[str, Any]) -> str:
+    if template == "letter" and style:
+        return LETTER_CSS
     if template not in DESIGNED_TEMPLATES:
         return ""
     default = choose_design(template, variant=0, palette=0, width=595, height=842)
@@ -179,7 +232,8 @@ def design_css(template: str, style: Mapping[str, Any]) -> str:
         ":root { "
         + " ".join(
             f"--{key}: {design[key]};"
-            for key in ("pale", "wash", "ink", "accent", "radius")
+            for key in ("pale", "wash", "ink", "accent", "radius", "hero-width",
+                        "hero-type", "hero-pad", "grid-count")
         )
         + " }"
         "body { color: var(--ink); }"
@@ -224,6 +278,7 @@ def compose(
         return "\n".join(markup for _, _, markup in remaining)
 
     layout = escape(str(style.get("layout") or ""), quote=True)
+    classes = escape(str(style.get("classes") or ""), quote=True)
     head = take(types=("title", "subtitle"))
     if template == POSTER:
         emoji = style.get("emoji_src")
@@ -233,7 +288,7 @@ def compose(
         mark += "</span>"
         photos = take(types=("figure",))
         return (
-            f'<main class="design-poster {layout}"><div class="poster-hero">'
+            f'<main class="design-poster {layout} {classes}"><div class="poster-hero">'
             f'<header class="poster-head">{mark}{head}</header>'
             + (f'<div class="poster-pictures">{photos}</div>' if photos else "")
             + f'</div><section class="poster-copy">{rest()}'
@@ -253,14 +308,17 @@ def compose(
         take("feature_blocks")
         details, faq = take("product_details"), take("faq")
         footer = take("footer")
+        hero = (
+            f'<header class="web-hero"><div class="web-intro">{head}{intro}</div>'
+            + (f'<div class="web-photos">{photos}</div>' if photos else "")
+            + "</header>"
+        )
+        features = '<div class="web-features">' + "".join(f'<section class="web-card">{card}</section>' for card in cards) + "</div>"
         return (
             f'<main class="web-shell {layout}">'
             + (f'<nav class="web-nav">{nav}</nav>' if nav else "")
-            + f'<header class="web-hero"><div class="web-intro">{head}{intro}</div>'
-            + (f'<div class="web-photos">{photos}</div>' if photos else "")
-            + '</header><div class="web-features">'
-            + "".join(f'<section class="web-card">{card}</section>' for card in cards)
-            + '</div><div class="web-details">'
+            + (features + hero if layout == "web-feature-first" else hero + features)
+            + '<div class="web-details">'
             + (f"<section>{details}</section>" if details else "")
             + (f"<section>{faq}</section>" if faq else "")
             + "</div>"
@@ -273,8 +331,18 @@ def compose(
     meta, items = take("invoice_details"), take("line_items")
     totals, notes = take(*TOTAL_ROLES), take("payment", "terms")
     signatures = take("signatures")
+    brand = ""
+    if seller and (logo := style.get("logo_src")):
+        brand = f'<div class="invoice-brand">{_picture(logo)}{seller}</div>'
+        seller = ""
+    if stamp := style.get("stamp_src"):
+        positions = [match.start() for match in re.finditer("</li>", signatures)]
+        holder = int(style.get("stamp_holder", 0))
+        if 0 <= holder < len(positions):
+            closing = positions[holder]
+            signatures = signatures[:closing] + _picture(stamp, "holder-stamp") + signatures[closing:]
     return (
-        f'<main class="{layout}"><header class="invoice-head">{head}</header>'
+        f'<main class="{layout}"><header class="invoice-head">{brand}{head}</header>'
         '<div class="invoice-parties">'
         + (f"<section>{seller}</section>" if seller else "")
         + (f"<section>{buyer}</section>" if buyer else "")
@@ -283,6 +351,36 @@ def compose(
         f'<section class="invoice-summary">{totals}</section>'
         f'<section class="invoice-notes">{notes}</section>'
         f'<section class="invoice-signatures">{signatures}</section>' + rest() + "</main>"
+    )
+
+
+def _picture(src: Any, cls: str = "") -> str:
+    return f'<img class="{cls}" src="{escape(str(src), quote=True)}" alt="">'
+
+
+def invoice_stamp_holder(blocks: list[dict[str, Any]]) -> int | None:
+    holder = next((block for block in blocks if block.get("role") == "signatures"), {})
+    return next((index for index, item in enumerate(holder.get("items") or [])
+                 if "مهر" in item and "خریدار" not in item), None)
+
+
+def compose_letter(parts: list[tuple[str, str, str]], design: Mapping[str, Any]) -> str:
+    meta_roles = {"reference_line", "number", "date", "subject", "recipient"}
+    fixed_roles = meta_roles | {"letterhead", "letter_footer", "signatory_block"}
+    head = "".join(html for role, _, html in parts if role == "letterhead")
+    foot = "".join(html for role, _, html in parts if role == "letter_footer")
+    meta = "".join(html for role, _, html in parts if role in meta_roles)
+    signoff = "".join(html for role, _, html in parts if role == "signatory_block")
+    middle = "".join(html for role, btype, html in parts if role not in fixed_roles and btype not in {"title", "subtitle"})
+    title = "".join(html for _, btype, html in parts if btype in {"title", "subtitle"})
+    logo = _picture(design["logo_src"]) if design.get("logo_src") else ""
+    stamp = _picture(design["stamp_src"], "holder-stamp") if design.get("stamp_src") else ""
+    label = escape(str(design.get("layout") or ""), quote=True)
+    return (
+        f'<main class="letter-document {label}"><div><header class="letter-head">{logo}{head}</header>'
+        f'{title}<div class="letter-meta">{meta}</div>{middle}'
+        f'<div class="letter-signoff">{signoff}{stamp}</div></div>'
+        f'<footer class="letter-footer">{foot}</footer></main>'
     )
 
 

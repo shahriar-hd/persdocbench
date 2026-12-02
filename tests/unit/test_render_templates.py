@@ -137,7 +137,7 @@ def test_a_figure_without_a_source_still_occupies_its_slot() -> None:
     blocks = [{"type": "figure", "role": "تصویر", "caption": "نمودار رشد"}]
     html, counts = tpl.render_blocks(blocks)
     assert "figbox" in html
-    assert "نمودار رشد" in html
+    assert "نمودار رشد" not in html
     assert counts["figure"] == 1
 
 
@@ -146,6 +146,19 @@ def test_a_figure_uses_the_provided_source() -> None:
     html, _ = tpl.render_blocks(blocks, figure_src=lambda b: "assets/fig-1.png")
     assert 'src="assets/fig-1.png"' in html
     assert "figbox" not in html
+    assert "نمودار" not in html
+    assert blocks[0]["caption"] == "نمودار"
+
+
+def test_legacy_figure_markup_is_omitted_from_body_and_word_count() -> None:
+    text = (
+        "متن آغاز. [FIG: آزمایش] جمله بررسی است. کپشن: دقت را ۰.۷۲ نشان می‌دهد. متن بعد."
+    )
+    blocks = [{"type": "paragraph", "text": text}]
+    body, _ = tpl.render_blocks(blocks)
+    assert _visible_text(body).strip() == "متن آغاز. جمله بررسی است. متن بعد."
+    assert _page_words(blocks, include_figure_captions=False) == 7
+    assert blocks[0]["text"] == text
 
 
 # --------------------------------------------------------------------------- #
@@ -320,26 +333,25 @@ FULL_BLOCKS = [
 
 
 def test_no_visible_field_is_dropped_by_any_template() -> None:
-    # The invariant the renderer needs: the words read off the page equal the words the
-    # record holds. Three defects were found by asserting exactly this — a table caption
-    # that no <table> ever carried (2,027 blocks in the corpus) and a lead sentence dropped
-    # from list and dialogue blocks that also had items.
+    # The body must retain the visible words, including table captions and list leads.
     for domain, template in tpl.DOMAIN_TEMPLATE.items():
-        body, _ = tpl.render_blocks(FULL_BLOCKS)
+        body, _ = tpl.render_blocks(FULL_BLOCKS, template=template)
         html = tpl.document_html(
             body, css=tpl.page_css(template=template, family="Sahel"), title="آزمون"
         )
         assert body in html  # a template fragment may style the body, never rewrite it
         words = len(re.sub(r"<[^>]+>", " ", body).split())
-        assert words == _page_words(FULL_BLOCKS), f"{domain}/{template}: {words} words"
+        assert words == _page_words(FULL_BLOCKS, include_figure_captions=False), (
+            f"{domain}/{template}: {words} words"
+        )
         for needle in (
             "جدول یک: مقادیر اندازه گیری شده",
             "فهرست اقلام مورد نیاز:",
             "روایت آغاز صحنه",
             "شماره پرونده",
-            "نمودار روند شاخص ها در سه سال",
         ):
             assert needle in html, f"{domain}/{template} lost {needle!r}"
+        assert "نمودار روند شاخص ها در سه سال" not in body
 
 
 def test_a_table_caption_is_part_of_the_page() -> None:
@@ -526,8 +538,26 @@ def test_every_page_css_carries_the_figure_bound() -> None:
 def test_inline_figures_are_bounded_in_both_dimensions() -> None:
     css = tpl.page_css(size="A4_portrait")
     assert ".figure img { width: auto; height: auto; }" in css
-    assert ".figure img { max-width: 40%; }" in css
+    assert "width: var(--figure-width); max-width: 100%;" in css
     assert ".figure img, .signature-img img { max-height:" in css
+
+
+def test_display_portfolios_vary_structures_without_changing_the_palette() -> None:
+    for template in (tpl.designs.POSTER, tpl.designs.WEBSITE):
+        portfolio = [tpl.designs.choose_design(template, variant=variant, palette=1, width=510, height=650)
+                     for variant in range(tpl.designs.DISPLAY_LAYOUT_COUNT)]
+        assert len({item["layout_id"] for item in portfolio}) == 54
+        assert len({(item["layout"], item["classes"], item["hero-pad"], item["grid-count"]) for item in portfolio}) == 54
+        assert {item["theme"] for item in portfolio} == {"jade"}
+
+
+def test_invoice_stamp_uses_shop_holder_labels() -> None:
+    blocks = [{"type": "list", "role": "signatures", "items": ["امضای خریدار", "مهر و امضای فروشگاه"]}]
+    holder = tpl.designs.invoice_stamp_holder(blocks)
+    assert holder == 1
+    html, _ = tpl.render_blocks(blocks, template=tpl.designs.INVOICE,
+                                design={"stamp_src": "stamp.png", "stamp_holder": holder})
+    assert 'امضای خریدار</li><li>مهر و امضای فروشگاه<img class="holder-stamp"' in html
 
 
 # --------------------------------------------------------------------------- #
@@ -626,7 +656,7 @@ def test_a_text_sample_figure_slot_collapses_rather_than_faking_a_frame() -> Non
         [{"type": "figure", "role": "تصویر", "caption": "زیرنویس"}]
     )
     assert 'class="figbox"' in body
-    assert "زیرنویس" in body
+    assert "زیرنویس" not in body
     assert counts["figure"] == 1
     assert "height: 0" in tpl.TEMPLATES["text_sample"]
 

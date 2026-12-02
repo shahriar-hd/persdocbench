@@ -41,7 +41,7 @@ import random
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -55,8 +55,20 @@ from persdocbench.content.blocks import decode as decode_blocks  # noqa: E402
 from persdocbench.content.blocks import flatten_text  # noqa: E402
 from persdocbench.content.dispatcher import Dispatcher, Request, Response  # noqa: E402
 from persdocbench.content.dotenv import load_dotenv  # noqa: E402
+from persdocbench.content.figures import (  # noqa: E402
+    EQUATION_DOMAINS,
+    FIGURE_KINDS,
+    MULTI_FIGURE_DOMAINS,
+    PLACEMENTS,
+    REFILL_DOMAINS,
+    UNCAPTIONED_DOMAINS,
+    allowed_kinds,
+    english_text,
+    is_billing_measure,
+)
 from persdocbench.content.gates import (  # noqa: E402
     body_text,
+    find_echo,
     mean_words_per_sentence,
     numeric_density,
     prose_lines,
@@ -74,10 +86,13 @@ from persdocbench.content.nvidia import (  # noqa: E402
     NvidiaClient,
     ParamRejected,
 )
+from persdocbench.content.questions import PERSIAN_LETTER, draft_questions  # noqa: E402
+from persdocbench.render.document_graphics import graphics_for_document  # noqa: E402
 
 GEN = ROOT / "configs" / "content" / "generation_v1.yaml"
 REG = ROOT / "configs" / "content" / "register_v1.yaml"
 PRM = ROOT / "configs" / "content" / "prompts_v1.yaml"
+TRAINING = ROOT / "configs" / "content" / "training_corpus_v1.yaml"
 
 # Errors that mean "this model id cannot serve this request", not "the content is bad".
 MODEL_ERRORS = (ModelForbidden, ModelUnavailable, ModelUnsupported, ParamRejected)
@@ -99,6 +114,10 @@ class Unit:
     image_slot: bool = False  # D37: unit text carries a [FIG: ...] placeholder
     document_variant: str | None = None
     image_topic: str | None = None
+    figure_kind: str | None = None
+    columns: int = 1
+    equation_slot: bool = False
+    expand: bool = False
 
     def meta(self) -> dict[str, object]:
         record: dict[str, object] = {
@@ -109,11 +128,16 @@ class Unit:
             "digit_style": self.digit_style,
             "angle": self.angle,
             "image_slot": self.image_slot,
+            "columns": self.columns,
+            "equation_slot": self.equation_slot,
+            "expand": self.expand,
         }
         if self.document_variant:
             record["document_variant"] = self.document_variant
         if self.image_topic:
             record["image_topic"] = self.image_topic
+        if self.figure_kind:
+            record["figure_kind"] = self.figure_kind
         return record
 
 
@@ -143,6 +167,7 @@ def build_plan(
     subject_fields: Iterable[str] | None = None,
     register: str | None = None,
     image_topics: tuple[str, ...] = (),
+    prefix: str = "",
 ) -> list[Unit]:
     """Allocate ``count`` units across domain × subject_field, then assign registers."""
     rng = random.Random(seed)
@@ -204,6 +229,7 @@ def build_plan(
         variants = tuple(
             (prm.get("domain_spec", {}).get(domain) or {}).get("variants") or {}
         )
+        equations = set(random.Random(f"{seed}|{domain}|equation").sample(range(n), round(0.40 * n))) if domain in EQUATION_DOMAINS else set()
         for i in range(n):
             digit_style = rng.choices(
                 list(digit_styles), weights=list(digit_styles.values())
@@ -217,9 +243,12 @@ def build_plan(
                 if image_topics and domain in {"poster", "website"}
                 else None
             )
+            columns = {"academic_paper": 2, "news_web": 2 + i % 2,
+                       "magazine_article": 2, "book_textbook": 1 + i % 2,
+                       "book_literary": 1 + int(i % 3 == 0), "business_report": 2}.get(domain, 1)
             units.append(
                 Unit(
-                    unit_id=f"{domain}_{i:04d}",
+                    unit_id=f"{prefix}{domain}_{i:04d}",
                     domain=domain,
                     subject_field=(
                         prm["image_topics"][image_topic]["subject_field"]
@@ -232,10 +261,46 @@ def build_plan(
                     image_slot=bool(image_topic) or image_slot,
                     document_variant=variants[i % len(variants)] if variants else None,
                     image_topic=image_topic,
+                    columns=columns,
+                    equation_slot=i in equations,
                 )
             )
     units.sort(key=lambda u: u.unit_id)
     return units
+
+
+def visual_plan(units: list[Unit], *, seed: int, rate: float, kind: str | None) -> list[Unit]:
+    planned = {unit.unit_id for unit in units if unit.image_topic}
+    eligible = [unit for unit in units if unit.unit_id not in planned
+                and any(kind in (None, candidate) for candidate in allowed_kinds(unit.domain))]
+    random.Random(seed).shuffle(eligible)
+    planned.update(unit.unit_id for unit in eligible[:max(0, round(len(units) * rate) - len(planned))])
+    return [replace(unit, image_slot=unit.unit_id in planned,
+                    figure_kind=kind if unit.unit_id in planned else None) for unit in units]
+
+
+def training_profile(reg: dict[str, Any], prm: dict[str, Any]) -> None:
+    profile = yaml.safe_load(TRAINING.read_text(encoding="utf-8"))
+    domains = reg["domains"]
+    for name in tuple(domains):
+        if domains[name].get("manual_source"):
+            del domains[name]
+        else:
+            domains[name]["share"] = profile["existing_weight"]
+    for name, extension in profile["extensions"].items():
+        template = domains[extension["base"]]
+        elements = extension["elements"]
+        domains[name] = {
+            **template, "required_elements": list(elements), "share": extension["weight"],
+            "tables_expected": extension.get("tables_expected", 0),
+        }
+        prm["domain_labels"][name] = {"fa": extension["fa"], "element_labels": elements}
+        prm["domain_spec"][name] = {"rules": extension["rules"], "lexicon": "none", "length": extension["length"]}
+        for subject in extension["subjects"]:
+            reg["subject_fields"][subject].setdefault("host_domains", []).append(name)
+    total = sum(domain["share"] for domain in domains.values())
+    for domain in domains.values():
+        domain["share"] /= total
 
 
 def partition(units: list[Unit], *, workers: int, index: int) -> list[Unit]:
@@ -263,10 +328,12 @@ DEFAULT_LENGTH_NOTE = """طول متن: بدنهٔ متن (بدون سرتیتر
 بخش‌های موجود ناقص است، نه اینکه باید بخش تازه‌ای یا حاشیه‌ای اضافه شود."""
 
 
-def domain_length_band(domain: str, prm: Mapping[str, Any]) -> tuple[float, float]:
+def domain_length_band(
+    domain: str, prm: Mapping[str, Any], *, graphic: bool = False,
+) -> tuple[float, float]:
     """(min, max) body words for a domain, falling back to the global band."""
     ds = ((prm.get("domain_spec") or {}).get(domain) or {}).get("length") or {}
-    length = prm.get("length") or {}
+    length = prm.get("figure_review_length" if graphic else "length") or {}
     lo = float(ds.get("body_words_min", length.get("body_words_min", 0)) or 0)
     hi = float(ds.get("body_words_max", length.get("body_words_max", 0)) or 0)
     return lo, hi
@@ -359,9 +426,17 @@ def build_prompt(
         **dlabel["element_labels"],
         "figure": str(prm.get("figure_element_label", "")),
     }
+    if unit.domain == "administrative_letter":
+        labels.update(subject="موضوع", date="تاریخ")
     elements = "، ".join(f"{labels.get(e, e)} (role: {e})" for e in element_ids)
     angle = next(a["fa"] for a in prm["angles"] if a["id"] == unit.angle)
     length = ds.get("length") or prm["length"]
+    if unit.figure_kind and not ds.get("length"):
+        length = prm["figure_review_length"]
+    if unit.columns > 1 and not unit.figure_kind:
+        length = {"body_words_min": 375, "body_words_max": 600, "target_min": 510 if unit.columns == 3 else 450}
+    if unit.expand:
+        length = {"body_words_min": 490, "body_words_max": 700, "target_min": 590}
     variation_line = _variation_line(unit.unit_id, ds.get("variation") or {})
     extra_rules = "".join(f"\n{rule}" for rule in ds.get("rules", []))
     if variation_line:
@@ -391,7 +466,9 @@ def build_prompt(
             register_fa=register_fa,
         )
     figure_line = ""
-    if unit.image_slot:
+    if unit.figure_kind:
+        figure_line = prm["figure_kind_prompts"].get(unit.figure_kind, "")
+    elif unit.image_slot and not json_mode:
         # In JSON mode the image must be a block, not a marker buried in a sentence:
         # a "[FIG: ...]" inside body_copy is invisible to the renderer, which needs a
         # (type, caption) block to place a real image (D40/D46). A domain may describe
@@ -401,7 +478,11 @@ def build_prompt(
         figure_line = str(ds.get(key) or prm.get(key, ""))
     if unit.image_topic:
         topic = prm["image_topics"][unit.image_topic]["fa"]
-        figure_line += f"\nموضوع ثابت عنوان، متن و عکس: {topic}"
+        figure_line += (
+            f"\nموضوع ثابت عنوان، متن و عکس: {topic}"
+            "\nنام خاص مکان یا شیء را در title_en و description_en به انگلیسی بنویسید. "
+            "دربارهٔ مکان یا شیء واقعی، سال، ارتفاع، ظرفیت، تعرفه و اندازهٔ تأییدنشده ننویسید."
+        )
     table_line = (
         ds.get("table_instruction", prm.get("table_instruction", ""))
         if domain.get("tables_expected", 0)
@@ -415,14 +496,45 @@ def build_prompt(
         if json_mode
         else ""
     )
-    if json_mode and unit.image_slot:
-        # Append the required member to the contract itself. Describing it in prose is
-        # not enough: the contract lists "figure" as one of several possible shapes, and
-        # a page whose element list has no figure dropped it (D54: 728 of 1,783 image
-        # slots in the 14 prose domains).
-        hint = str(prm.get("figure_contract_hint") or "")
-        if hint:
-            json_line = json_line + "\n" + hint
+    if json_mode:
+        system += (
+            "\nخروجی JSON باید کلیدهای title، title_en، subtitle، blocks و questions را "
+            "داشته باشد. دادهٔ تصویر و فرمول را تنها در عضو مخصوص آن بگذارید."
+        )
+        json_line += "\n" + str(prm["document_metadata_contract"])
+        if rule := prm.get("question_rules", {}).get(unit.domain):
+            json_line += "\n" + str(rule)
+        if unit.image_topic:
+            json_line += '\nبرای این موضوع، figure_kind باید "photo" باشد.'
+        if unit.image_slot:
+            choices = (unit.figure_kind,) if unit.figure_kind else (
+                ("photo",) if unit.image_topic else allowed_kinds(unit.domain)
+            )
+            count = "۱ تا ۳ تصویر" if unit.domain in MULTI_FIGURE_DOMAINS else "دقیقاً یک تصویر"
+            caption = "caption_visible=false و caption خالی" if unit.domain in UNCAPTIONED_DOMAINS else "برای زیرنویس تحریریه caption فارسی و caption_visible=true بیاورید، در غیر این صورت false"
+            json_line += (
+                f"\n{count} با figure_kind فقط از میان {', '.join(choices)} بسازید. "
+                "هر figure را در آرایه blocks همان‌جایی بگذارید که باید خوانده شود، کنار متن مربوط به آن. "
+                f"برای placement از {', '.join(PLACEMENTS)} و برای aspect از portrait، landscape یا square استفاده کنید. "
+                f"برای عکس، description_en موضوع مشخص قابل عکاسی باشد. {caption}. "
+                "برای نمودار، header و rows داده‌های فرضی هم‌واحد را کامل بدهید و هرگز مبلغ کل، بدهی یا مبلغ پرداخت را نمودار نکنید. "
+                'برای diagram، یک عضو مانند "diagram":{"layout":"branch","nodes":[{"id":"a","label":"ورودی","shape":"ellipse"},{"id":"b","label":"اندازه‌گیری","shape":"box"}],"edges":[{"from":"a","to":"b","label":""}]} در خود figure بگذارید. '
+                "layout از vertical، horizontal، branch و cycle انتخاب می‌شود. ساختار باید با موضوع متن مرتبط باشد."
+            )
+        else:
+            json_line += "\nدر این سند هیچ عضو figure قرار ندهید."
+        if unit.equation_slot:
+            json_line += (
+                '\nبین بندهای مربوط، یک عضو {"type":"formula","role":"equation","latex":"E = mc^2"} '
+                "با فرمول متفاوت و متناسب با متن قرار دهید و معنی نمادها را در متن فارسی بیان کنید. "
+                r"در JSON، هر \ از LaTeX را با \\ بنویسید. از frac، sqrt، sum، int و نمادهای ساده استفاده کنید."
+            )
+        else:
+            json_line += "\nدر این سند عضو formula قرار ندهید."
+        if unit.columns > 1:
+            json_line += f"\nصفحه {unit.columns} ستون دارد. متن پیوسته را به بندهای کامل ۴۰ تا ۶۰ واژه‌ای تقسیم کنید."
+        if unit.expand:
+            json_line += "\nبرای پر شدن صفحه جزئیات تازه، مشاهده‌ها و مثال‌های مرتبط اضافه کنید و متن یا عنوان را تکرار نکنید."
     # The template carries two prose-shaped fixed paragraphs; a domain may replace
     # either with its own wording (D54). Both are pre-formatted so the outer format
     # call never sees a stray brace.
@@ -482,13 +594,18 @@ class Writer:
 
     out_dir: Path
     shard_size: int
-    accepted: list[dict[str, object]] = field(default_factory=list)
-    rejects: list[dict[str, object]] = field(default_factory=list)
+    accepted: int = 0
+    rejects: int = 0
     _shard: int = 0
     _in_shard: int = 0
 
     def __post_init__(self) -> None:
         (self.out_dir / "shards").mkdir(parents=True, exist_ok=True)
+        shards = sorted((self.out_dir / "shards").glob("shard-*.jsonl"))
+        if shards:
+            self._shard = int(shards[-1].stem.removeprefix("shard-"))
+            with shards[-1].open(encoding="utf-8") as handle:
+                self._in_shard = sum(bool(line.strip()) for line in handle)
 
     def _path(self) -> Path:
         return self.out_dir / "shards" / f"shard-{self._shard:04d}.jsonl"
@@ -502,14 +619,14 @@ class Writer:
             fh.flush()
             os.fsync(fh.fileno())
         self._in_shard += 1
-        self.accepted.append(record)
+        self.accepted += 1
 
     def reject(self, record: dict[str, object]) -> None:
         with (self.out_dir / "rejects.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        self.rejects.append(record)
+        self.rejects += 1
 
 
 def _config_hashes() -> dict[str, str]:
@@ -571,6 +688,8 @@ async def dispatch(
             .get(unit.domain, {})
             .get("max_tokens", params["max_tokens"])
         )
+        if (unit.columns > 1 and not unit.figure_kind) or unit.expand:
+            token_limit = max(int(token_limit), 5500)
         return Request(
             prompt=user,
             model=model,
@@ -586,7 +705,11 @@ async def dispatch(
             meta={
                 **unit.meta(),
                 "system_sha256": text_sha256(system),
-                "min_words": domain_min_words(unit.domain, prm),
+                "min_words": (
+                    prm["figure_review_length"]["body_words_min"]
+                    if unit.figure_kind and not prm.get("domain_spec", {}).get(unit.domain, {}).get("length")
+                    else domain_min_words(unit.domain, prm)
+                ),
             },
         )
 
@@ -610,22 +733,74 @@ async def dispatch(
                 variant=str(variant),
                 digit_style=str(req.meta["digit_style"]),
             )
-            payload["provider_output"] = raw
             if problem:
                 payload["invoice_build_error"] = problem
             else:
                 text = flatten_text(payload["blocks"])
+        payload["provider_output"] = raw
+        payload["title_en"] = english_text(payload["title_en"])
+        domain = str(req.meta["domain"])
+        figure_types = allowed_kinds(domain)
+        forced = req.meta.get("figure_kind") or ("photo" if req.meta.get("image_topic") else None)
+        if forced:
+            figure_types = tuple(kind for kind in figure_types if kind == forced)
+        kept = []
+        cap = 3 if domain in MULTI_FIGURE_DOMAINS else 1
+        good_figures = 0
+        for block in payload["blocks"]:
+            if block.get("type") == "formula" and (not req.meta.get("equation_slot") or not block.get("latex")):
+                continue
+            if block.get("type") == "figure":
+                if not req.meta.get("image_slot") or block.get("figure_kind") not in figure_types or good_figures >= cap:
+                    continue
+                block["placement"] = block.get("placement") if block.get("placement") in PLACEMENTS else "inline"
+                if domain in UNCAPTIONED_DOMAINS:
+                    block["caption_visible"] = False
+                if is_billing_measure(str(block.get("caption") or "")):
+                    continue
+                good_figures += 1
+            kept.append(block)
+        payload["blocks"] = kept
+        payload["has_figure"] = bool(good_figures)
+        text = flatten_text(kept)
+        payload["questions"], evidence_roles = draft_questions(
+            str(req.meta["unit_id"]), payload["questions"], payload["blocks"]
+        )
+        payload["question_evidence_roles"] = evidence_roles
         return text, payload
 
     def check_payload(payload: dict[str, Any], req: Request) -> list[str]:
         blocks = payload["blocks"]
         variant = req.meta.get("document_variant")
+        if not PERSIAN_LETTER.search(payload["title"]):
+            return ["missing_persian_title"]
+        if not payload["title_en"] or find_echo(payload["title_en"]):
+            return ["missing_english_title"]
+        if len(payload["questions"]) < 2:
+            return ["insufficient_grounded_questions"]
+        if req.meta["domain"] == "administrative_letter" and (
+            {"subject", "date"} - payload["question_evidence_roles"]
+        ):
+            return ["missing_letter_subject_or_date_question"]
         if req.meta["domain"] == "financial_invoice" and variant:
             if error := payload.get("invoice_build_error"):
                 return [str(error)]
-            return invoice_checks(blocks, str(variant))
-        if req.meta.get("image_topic") and not payload["has_figure"]:
-            return ["missing_photo_description"]
+            if "amount_due" not in payload["question_evidence_roles"]:
+                return ["missing_payable_amount_question"]
+            if problems := invoice_checks(blocks, str(variant)):
+                return problems
+        if req.meta.get("image_slot"):
+            graphics = {index for index, _ in graphics_for_document({"domain": req.meta["domain"], "blocks": blocks})}
+            valid_images = {
+                index for index, b in enumerate(blocks)
+                if b.get("type") == "figure" and b.get("figure_kind") == "photo"
+                and english_text(b.get("description_en") or b.get("caption_en"))
+            }
+            assigned = {index for index, block in enumerate(blocks) if block.get("type") == "figure"}
+            if not assigned or assigned - graphics - valid_images:
+                return ["missing_or_invalid_figure"]
+        if req.meta.get("equation_slot") and not any(b.get("type") == "formula" for b in blocks):
+            return ["missing_formula"]
         return []
 
     def on_reject(req: Request, resp: Response, report: Any) -> None:
@@ -646,6 +821,9 @@ async def dispatch(
                 "image_slot": req.meta["image_slot"],
                 "document_variant": req.meta.get("document_variant"),
                 "image_topic": req.meta.get("image_topic"),
+                "figure_kind": req.meta.get("figure_kind"),
+                "columns": req.meta["columns"],
+                "equation_slot": req.meta["equation_slot"],
                 "reason": ",".join(report.reasons),
                 "gate": report.as_dict(),
                 "text": resp.text,
@@ -663,6 +841,7 @@ async def dispatch(
 
     def on_ok(req: Request, resp: Response, report: Any) -> None:
         wc = report.words
+        payload = resp.payload or {}
         writer.accept(
             {
                 "unit_id": req.meta["unit_id"],
@@ -676,16 +855,24 @@ async def dispatch(
                 "image_slot": req.meta["image_slot"],
                 "document_variant": req.meta.get("document_variant"),
                 "image_topic": req.meta.get("image_topic"),
+                "figure_kind": req.meta.get("figure_kind"),
+                "columns": req.meta["columns"],
+                "equation_slot": req.meta["equation_slot"],
                 "text": resp.text,
                 "text_sha256": text_sha256(resp.text),
                 **(
                     {
-                        "provider_output": resp.payload["provider_output"],
-                        "invoice_price_source": resp.payload["invoice_price_source"],
+                        "document_id": req.meta["unit_id"],
+                        "title": payload["title"],
+                        "title_en": payload["title_en"],
+                        "questions": payload["questions"],
+                        "provider_output": payload["provider_output"],
                     }
-                    if resp.payload and "invoice_price_source" in resp.payload
+                    if resp.payload
                     else {}
                 ),
+                **({"invoice_price_source": payload["invoice_price_source"]}
+                   if "invoice_price_source" in payload else {}),
                 "blocks": (resp.payload or {}).get("blocks", []),
                 "has_table": bool((resp.payload or {}).get("has_table")),
                 "has_figure": bool((resp.payload or {}).get("has_figure")),
@@ -715,17 +902,6 @@ async def dispatch(
     for model in models:
         if not remaining:
             break
-        reqs = []
-        for unit in remaining.values():
-            r = make(unit, model)
-            if resume and ledger.is_terminal(r.id):
-                # already answered in an earlier run: keep whatever it produced
-                remaining.pop(unit.unit_id)
-                continue
-            reqs.append(r)
-        if not reqs:
-            continue
-
         disp = Dispatcher(
             client,
             ledger,
@@ -742,8 +918,8 @@ async def dispatch(
             on_ok=on_ok,
             on_reject=on_reject,
         )
-        stats = await disp.run(reqs)
-        rounds.append({"model": model, "requests": len(reqs), **stats.summary()})
+        stats = await disp.run(make(unit, model) for unit in remaining.values())
+        rounds.append({"model": model, "requests": len(remaining), **stats.summary()})
 
         # Which units are still eligible for the next model?
         next_remaining: dict[str, Unit] = {}
@@ -777,8 +953,8 @@ async def dispatch(
 
     return {
         "rounds": rounds,
-        "accepted": len(writer.accepted),
-        "rejected": len(writer.rejects),
+        "accepted": writer.accepted,
+        "rejected": writer.rejects,
         "keys": pool.snapshot(),
         "ledger": ledger.counts(),
         "slept_seconds": round(pool.slept_seconds, 1),
@@ -841,7 +1017,8 @@ def apply_register_thresholds(
         domain_cfg = reg["domains"].get(domain, {})
         ds = domain_spec.get(domain) or {}
         waivers = set(ds.get("waivers") or [])
-        band_lo, band_hi = domain_length_band(domain, prm) if prm else (lo, hi)
+        graphic = bool(rec.get("figure_kind"))
+        band_lo, band_hi = domain_length_band(domain, prm, graphic=graphic) if prm else (lo, hi)
         need_num = float(r3.get(domain_cfg.get("numeric_policy", "moderate"), 0.0))
         flags = []
         if (
@@ -865,7 +1042,7 @@ def apply_register_thresholds(
         gate["thresholds_source"] = "configs/content/register_v1.yaml (uncalibrated)"
         if waivers:
             gate["waived_checks"] = sorted(waivers)
-        if ds.get("length"):
+        if ds.get("length") or graphic:
             gate["length_band"] = [band_lo, band_hi]
         rec["gate"] = gate
 
@@ -911,6 +1088,17 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="repeatable topic ID from prompts_v1.yaml for a poster or website with a sourced photo",
     )
+    ap.add_argument(
+        "--figure-rate",
+        type=float,
+        help="share of selected documents to request a figure for; fixed photo topics take priority",
+    )
+    ap.add_argument(
+        "--figure-kind", choices=FIGURE_KINDS,
+        help="request this type of labeled graphic on the selected figure pages",
+    )
+    ap.add_argument("--profile", choices=("benchmark", "training"), default="benchmark")
+    ap.add_argument("--expand-from", type=Path, help="regenerate prose units listed in a render's needs-more-text.jsonl")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--model", default=None, help="override the candidate list")
     ap.add_argument("--concurrency", type=int, default=8)
@@ -952,6 +1140,8 @@ def main(argv: list[str] | None = None) -> int:
     gen = yaml.safe_load(GEN.read_text(encoding="utf-8"))
     reg = yaml.safe_load(REG.read_text(encoding="utf-8"))
     prm = yaml.safe_load(PRM.read_text(encoding="utf-8"))
+    if args.profile == "training":
+        training_profile(reg, prm)
     if args.image_topic:
         selected_domains = set(args.only_domain or args.domain or ())
         if not selected_domains & {"poster", "website"}:
@@ -959,15 +1149,16 @@ def main(argv: list[str] | None = None) -> int:
         unknown = set(args.image_topic) - set(prm.get("image_topics", {}))
         if unknown:
             ap.error(f"unknown image topic(s): {sorted(unknown)}")
+    if args.image_topic and args.figure_kind:
+        ap.error("--image-topic selects photos and cannot be combined with --figure-kind")
 
     count = args.count
     if count is None:
-        bench = yaml.safe_load(
-            (ROOT / "configs" / "benchmark" / "benchmark_v1.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        count = int(bench["units"]["content_units_core"])
+        if args.profile == "training":
+            count = int(yaml.safe_load(TRAINING.read_text(encoding="utf-8"))["target_pages"])
+        else:
+            bench = yaml.safe_load((ROOT / "configs" / "benchmark" / "benchmark_v1.yaml").read_text(encoding="utf-8"))
+            count = int(bench["units"]["content_units_core"])
     if args.limit:
         count = min(count, args.limit)
 
@@ -980,11 +1171,14 @@ def main(argv: list[str] | None = None) -> int:
         subject_fields=args.subject_field,
         register=args.register,
         image_topics=tuple(args.image_topic),
+        prefix="train_" if args.profile == "training" else "",
     )
-    if args.workers > 1:
-        if not 0 <= args.worker_index < args.workers:
-            raise SystemExit("--worker-index must be in [0, --workers)")
-        units = partition(units, workers=args.workers, index=args.worker_index)
+    units = [u for u in units if not reg["domains"][u.domain].get("manual_source")]
+    figure_rate = args.figure_rate if args.figure_rate is not None else (1.0 if args.figure_kind else 0.65)
+    if not 0 <= figure_rate <= 1:
+        ap.error("--figure-rate must be between 0 and 1")
+    if args.format == "json":
+        units = visual_plan(units, seed=args.seed, rate=figure_rate, kind=args.figure_kind)
     if args.only_domain:
         # Dispatch filter, applied *after* the plan is built: --domain changes the plan
         # (and therefore the unit ids), --only-domain does not. This is how one domain's
@@ -999,12 +1193,22 @@ def main(argv: list[str] | None = None) -> int:
         got = {u.unit_id for u in units}
         if got != want:
             raise SystemExit(f"unknown unit id(s): {sorted(want - got)}")
-    units = [u for u in units if not reg["domains"][u.domain].get("manual_source")]
+    if args.expand_from:
+        with args.expand_from.open(encoding="utf-8") as handle:
+            queue = [json.loads(line) for line in handle if line.strip()]
+        wanted = {row["unit_id"] for row in queue if row.get("domain") in REFILL_DOMAINS}
+        available = {unit.unit_id for unit in units}
+        if missing := (wanted - available):
+            ap.error(f"refill queue does not match the original unit plan ({len(missing)} missing IDs)")
+        units = [replace(unit, expand=True) for unit in units if unit.unit_id in wanted]
+    if args.workers > 1:
+        if not 0 <= args.worker_index < args.workers:
+            ap.error("--worker-index must be in [0, --workers)")
+        units = partition(units, workers=args.workers, index=args.worker_index)
     if not units:
         ap.error(
             "no synthetic units selected; comic pages are reserved for manual sourcing"
         )
-
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_dir = (
         Path(args.out).resolve()
@@ -1020,20 +1224,16 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"model(s) in provider.never_use: {clash}")
 
     # plan first, always: a run that dies must still say what it asked for
-    plan_rows = []
-    for unit in units:
-        system, user = build_prompt(unit, reg, prm, json_mode=args.format == "json")
-        plan_rows.append(
-            {
+    with (out_dir / "requests.jsonl").open("w", encoding="utf-8") as fh:
+        for unit in units:
+            system, user = build_prompt(unit, reg, prm, json_mode=args.format == "json")
+            row = {
                 **unit.meta(),
                 "model_candidates": models,
                 "system_sha256": text_sha256(system),
                 "user_sha256": text_sha256(user),
                 "prompt_chars": len(system) + len(user),
             }
-        )
-    with (out_dir / "requests.jsonl").open("w", encoding="utf-8") as fh:
-        for row in plan_rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     by_domain = Counter(u.domain for u in units)
@@ -1052,6 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"fields      : {dict(sorted(by_field.items()))}")
     print(f"digit style : {dict(sorted(by_digits.items()))}")
     print(f"image slots : {dict(sorted(by_image.items()))}  (D37)")
+    print(f"formula slots: {sum(unit.equation_slot for unit in units)}")
     print(f"tbl expected: {dict(sorted(by_table.items()))}  (tables_expected)")
 
     if args.dry_run:
@@ -1062,10 +1263,12 @@ def main(argv: list[str] | None = None) -> int:
         print(sysmsg.strip())
         print("\n--- sample prompt (user) ---")
         print(usermsg.strip())
-        print(f"\nplan written: {out_dir / 'requests.jsonl'} ({len(plan_rows)} rows)")
+        print(f"\nplan written: {out_dir / 'requests.jsonl'} ({len(units)} rows)")
         return 0
 
     _read_env()
+    if base_url := os.environ.get("NVIDIA_BASE_URL"):
+        gen["provider"]["base_url"] = base_url
     raw = os.environ.get(gen["provider"]["key_env"])
     pool_keys = parse_keys(raw)
     if not pool_keys:
@@ -1097,9 +1300,8 @@ def main(argv: list[str] | None = None) -> int:
     # re-read accepted records from the shards to apply per-register soft thresholds
     accepted: list[dict[str, object]] = []
     for shard in sorted((out_dir / "shards").glob("shard-*.jsonl")):
-        for line in shard.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                accepted.append(json.loads(line))
+        with shard.open(encoding="utf-8") as source:
+            accepted.extend(json.loads(line) for line in source if line.strip())
     accepted[:] = [recompute_metrics(r, reg, prm) for r in accepted]
     apply_register_thresholds(accepted, reg, prm)
 
@@ -1109,6 +1311,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     manifest = {
         "run_id": out_dir.name,
+        "profile": args.profile,
+        "training_profile_sha256": text_sha256(TRAINING.read_text(encoding="utf-8")) if args.profile == "training" else None,
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "config_sha256": _config_hashes(),
         "seed": args.seed,
@@ -1129,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         "generation_params": gen["generation"],
         "keys_used": [k["id"] for k in result["keys"]["keys"]],  # fingerprints only
         "accepted": len(accepted),
+        "draft_vqa_questions": sum(len(r.get("questions") or []) for r in accepted),
         "rejected": int(result["rejected"]),
         "words_total": sum(words),
         "words_median": sorted(words)[len(words) // 2] if words else 0,
@@ -1148,11 +1353,13 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
     )
-    for rec in accepted:
-        with (out_dir / "shards" / "accepted-with-flags.jsonl").open(
-            "a", encoding="utf-8"
-        ) as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if accepted:
+        flags_path = out_dir / "shards" / "accepted-with-flags.jsonl"
+        pending_flags = flags_path.with_suffix(".tmp")
+        with pending_flags.open("w", encoding="utf-8") as fh:
+            for rec in accepted:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        pending_flags.replace(flags_path)
 
     print(f"\naccepted    : {len(accepted)}")
     print(f"rejected    : {result['rejected']}")

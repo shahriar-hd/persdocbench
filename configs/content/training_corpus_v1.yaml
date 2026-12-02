@@ -1,0 +1,73 @@
+version: 1
+target_pages: 250000
+existing_weight: 5
+taxonomy_reference: arXiv:2502.14949v2
+extensions:
+  book_textbook:
+    base: educational
+    fa: فصل کتاب درسی
+    subjects: [engineering_technical, education_social, computer_science, agriculture_environment]
+    weight: 6
+    elements: {chapter: عنوان فصل, body: متن و مثال, exercises: تمرین‌ها}
+    length: {body_words_min: 280, body_words_max: 440, target_min: 350}
+    rules: ['یک صفحه از میانهٔ فصل با مثال کامل و دو تمرین پایان صفحه بنویسید.']
+  business_report:
+    base: academic_paper
+    fa: گزارش عملیاتی کسب‌وکار
+    subjects: [finance_economics, engineering_technical, general_administration]
+    weight: 5
+    elements: {overview: خلاصهٔ دوره, indicators: شاخص‌ها, findings: یافته‌ها, action: تصمیم اجرایی}
+    length: {body_words_min: 260, body_words_max: 480, target_min: 360}
+    rules: ['یک واحد عملیاتی خیالی با دادهٔ نمونه و شاخص‌های غیرصورتحسابی گزارش کنید.']
+  reference_directory:
+    base: form_government
+    fa: فهرست ارجاع
+    subjects: [general_administration, education_social, literature_culture]
+    weight: 3
+    tables_expected: 1
+    elements: {scope: محدوده, listings: جدول مدخل‌ها, lookup_note: راهنمای ارجاع}
+    length: {body_words_min: 40, body_words_max: 130, target_min: 65}
+    rules: ['جدول مدخل‌های خیالی با بخش، طبقه و کد ارجاع بنویسید.']
+  event_schedule:
+    base: educational
+    fa: جدول برنامهٔ رویداد
+    subjects: [education_social, literature_culture, general_administration]
+    weight: 4
+    tables_expected: 1
+    elements: {overview: نام و روز رویداد, sessions: جدول نشست‌ها, access: توضیحات حضور}
+    length: {body_words_min: 60, body_words_max: 150, target_min: 90}
+    rules: ['نشست‌ها ساعت، نام، سالن و توضیح کوتاه داشته باشند. برنامهٔ خیالی بنویسید.']
+  restaurant_menu:
+    base: financial_invoice
+    fa: منوی رستوران
+    subjects: [literature_culture, general_administration]
+    weight: 4
+    tables_expected: 1
+    elements: {venue: نام رستوران, groups: گروه‌های غذا, menu_items: جدول غذا و قیمت, service: یادداشت سرویس}
+    length: {body_words_min: 35, body_words_max: 130, target_min: 65}
+    rules: ['منوی یک مجموعهٔ خیالی با نام گروه غذا، نام غذا، مواد اصلی و قیمت نمونه به تومان بنویسید.']
+  public_notice:
+    base: poster
+    fa: اطلاعیهٔ عمومی
+    subjects: [education_social, general_administration, agriculture_environment]
+    weight: 3
+    elements: {notice: متن اطلاعیه, access: زمان و محل, issuer: نام واحد صادرکننده}
+    length: {body_words_min: 55, body_words_max: 165, target_min: 90}
+    rules: ['اطلاعیهٔ کوتاه یک مجموعهٔ خیالی را با زمان، شرایط و محل دقیق بنویسید.']
+  product_catalog:
+    base: technical_manual
+    fa: کاتالوگ کالا
+    subjects: [engineering_technical, computer_science, agriculture_environment]
+    weight: 5
+    tables_expected: 1
+    elements: {range: گروه کالا, entries: مدل‌ها, specifications: جدول مشخصات, conditions: شرایط استفاده}
+    length: {body_words_min: 110, body_words_max: 230, target_min: 155}
+    rules: ['چند مدل خیالی از یک گروه محصول را با مشخصات قابل مقایسه و کاربردهای متفاوت معرفی کنید.']
+  historical_book:
+    base: book_literary
+    fa: صفحهٔ کتاب تاریخی
+    subjects: [literature_culture, law_policy]
+    weight: 4
+    elements: {chapter: سرصفحهٔ فصل, excerpt: بندهای روایت, notes: یادداشت پایانی}
+    length: {body_words_min: 250, body_words_max: 420, target_min: 330}
+    rules: ['روایت خیالی با فارسی کتابی قدیمی بنویسید. اثر، سند تاریخی یا نقل قول واقعی جعل نکنید.']

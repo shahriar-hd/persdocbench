@@ -96,6 +96,11 @@ def summary(index: list[dict], recipes: list[dict]) -> dict:
             sorted(Counter(row["fit_attempts"] for row in index).items())
         ),
         "figure_slots": sum(row["figure_slots"] for row in index),
+        "figure_documents": sum(
+            row.get("figure_source", "none") != "none" for row in index
+        ),
+        "vqa_documents": sum(bool(row.get("questions")) for row in index),
+        "vqa_questions": sum(len(row.get("questions") or []) for row in index),
         "figure_source": dict(
             sorted(
                 Counter(
@@ -184,14 +189,22 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
         "h1{font-size:20px}h2{font-size:15px;margin:20px 0 6px}",
         ".row{background:#fff;border:1px solid #ddd;border-radius:6px;padding:8px;margin:10px 0}",
         ".hdr{font-size:13px;color:#333;margin-bottom:6px}",
-        ".imgs{display:flex;gap:8px}",
-        ".cell{flex:1}.cell img{width:100%;border:1px solid #bbb;background:#fff}",
+        "nav{display:flex;flex-wrap:wrap;gap:7px 14px;margin:18px 0}",
+        ".imgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}",
+        ".cell img{width:100%;height:auto;max-height:75vh;object-fit:contain;"
+        "border:1px solid #bbb;background:#fff;box-sizing:border-box}",
         ".cap{font-size:11px;color:#555;margin-top:2px}",
         "details{font-size:11px;color:#444;margin-top:4px}",
+        ".vqa{margin-top:10px;border-top:1px solid #ddd;padding:8px 4px;font-size:14px}",
+        ".vqa>summary{cursor:pointer;font-weight:650}.qa{padding:6px 10px;background:#f5f7f8;"
+        "border-radius:6px;margin:6px 0;line-height:1.65}.qa p{margin:2px 0}"
+        ".qa dd{margin:2px 0}.qa-evidence{font-size:12px;max-width:85ch}",
         "code{background:#f0f0f0;padding:0 3px}",
         "</style></head><body>",
         f"<h1>Gate-4 render gallery — {summ['units']} documents × "
         f"{len(summ['conditions'])} conditions = {summ['images']} images</h1>",
+        f"<p>{summ['figure_documents']} of {summ['units']} documents contain a figure.</p>",
+        f"<p>{summ['vqa_questions']} VQA questions across {summ['vqa_documents']} documents.</p>",
         "<p>Approve or reject the matrix in <code>configs/content/rendering_v1.yaml</code>. "
         "For each row: is P1a still readable, and is P1b still a page a camera could take?</p>",
     ]
@@ -202,7 +215,18 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
             f"greyscale {spec['grayscale']} · validation ok "
             f"{spec['validation_ok']}/{spec['images']}</p>"
         )
-    for row in index:
+    counts = Counter(row["domain"] for row in index)
+    out.append("<nav aria-label='Categories'>")
+    for domain, count in sorted(counts.items()):
+        tag = escape(domain)
+        out.append(f"<a href='#category-{tag}'>{tag.replace('_', ' ')} ({count})</a>")
+    out.append("</nav>")
+    last_domain = None
+    for row in sorted(index, key=lambda item: (item["domain"], item["unit_id"])):
+        if row["domain"] != last_domain:
+            last_domain = row["domain"]
+            tag = escape(last_domain)
+            out.append(f"<h2 id='category-{tag}'>{tag.replace('_', ' ')}</h2>")
         out.append("<div class='row'>")
         out.append(
             f"<div class='hdr'><code>{escape(row['unit_id'])}</code> · {escape(row['domain'])}"
@@ -210,6 +234,9 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
             f" ({escape(row['font_role'])}) · {row['font_pt']}pt · fit attempts"
             f" {row['fit_attempts']} · figure slots {row['figure_slots']}</div>"
         )
+        if (fill := row.get("occupied_fraction")) is not None:
+            detail = " · text expansion queued" if row.get("needs_more_text") else ""
+            out.append(f"<div class='cap'>Content fill {fill:.0%} · {row.get('figure_files', 0)} figures{detail}</div>")
         if row.get("html"):
             out.append(
                 f"<p class='cap'><a href='{escape(row['html'])}'>HTML source</a></p>"
@@ -217,8 +244,13 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
         out.append("<div class='imgs'>")
         for recipe in row["recipes"]:
             src = f"pages/{recipe['condition']}/{row['unit_id']}_p0.png"
+            width, height = recipe["image"]["width"], recipe["image"]["height"]
+            description = escape(f"{row['unit_id']} {recipe['condition']}")
             out.append("<div class='cell'>")
-            out.append(f"<img src='{escape(src)}' alt='{escape(row['unit_id'])}'>")
+            out.append(
+                f"<a href='{escape(src)}'><img src='{escape(src)}' alt='{description}' "
+                f"width='{width}' height='{height}' loading='lazy'></a>"
+            )
             out.append(
                 f"<div class='cap'>{escape(recipe['condition'])} · "
                 f"{recipe['geometry']['dpi']} dpi · {recipe['image']['colour']} · "
@@ -235,9 +267,35 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
                 )
             out.append("</ul></details>")
             out.append("</div>")
-        out.append("</div></div>")
+        out.append("</div>")
+        out.extend(vqa_preview(row.get("questions") or []))
+        out.append("</div>")
     out.append("</body></html>")
     return "\n".join(out)
+
+
+def vqa_preview(items: list[dict]) -> list[str]:
+    if not items:
+        return ["<p class='cap'>No VQA questions for this page.</p>"]
+    out = [f"<details class='vqa'><summary>VQA preview ({len(items)})</summary>"]
+    for item in items:
+        question, answer = (escape(str(item.get(key) or "")) for key in ("question", "answer"))
+        review = escape(str(item.get("review_status") or "n/v"))
+        out.append(
+            f"<article class='qa' lang='fa' dir='rtl'><p><strong>{question}</strong></p>"
+            f"<p><span>پاسخ</span> <bdi>{answer}</bdi></p>"
+            f"<p class='cap' lang='en' dir='ltr'>Review status <code>{review}</code></p>"
+        )
+        if item.get("evidence"):
+            out.append("<details class='qa-evidence'><summary>شواهد در صفحه</summary><dl>")
+            for evidence in item["evidence"]:
+                block_id = escape(str(evidence["block_id"]))
+                fragments = " · ".join(escape(str(fragment)) for fragment in evidence["fragments"])
+                out.append(f"<dt><code>{block_id}</code></dt><dd>{fragments}</dd>")
+            out.append("</dl></details>")
+        out.append("</article>")
+    out.append("</details>")
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

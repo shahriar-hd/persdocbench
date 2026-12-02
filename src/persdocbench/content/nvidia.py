@@ -267,6 +267,34 @@ class NvidiaClient:
         items = data.get("data") if isinstance(data, dict) else data
         return list(items or [])
 
+    def embed_sync(
+        self, *, key: Key, model: str, texts: list[str], input_type: str
+    ) -> list[list[float]]:
+        payload = {
+            "model": model,
+            "input": texts,
+            "input_type": input_type,
+            "truncate": "END",
+            "encoding_format": "float",
+        }
+        url = f"{self.base_url.rstrip('/')}/embeddings"
+        try:
+            status, headers, raw = self.http(
+                "POST", url, self._headers(key),
+                json.dumps(payload, ensure_ascii=False).encode(), self.timeout,
+            )
+        except Exception as exc:
+            raise as_retryable(exc, what=f"POST {url} model={model}") from exc
+        if not 200 <= status < 300:
+            raise classify(status, headers, raw) or Fatal(str(status))
+        try:
+            rows = sorted(json.loads(raw)["data"], key=lambda row: row["index"])
+            if [row["index"] for row in rows] != list(range(len(texts))):
+                raise ValueError("missing or duplicate index")
+            return [[float(value) for value in row["embedding"]] for row in rows]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Retryable(f"invalid embedding response: {exc}") from exc
+
     def complete_sync(
         self,
         *,

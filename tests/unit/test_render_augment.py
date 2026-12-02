@@ -226,7 +226,8 @@ def test_probability_one_always_applies() -> None:
 # --------------------------------------------------------------------------- #
 def test_every_registered_effect_runs_and_records_parameters(texture_root: str) -> None:
     page = _page()
-    context = {"back_page": page, "back_unit_id": "back", "texture_root": texture_root}
+    context = {"back_page": page, "back_unit_id": "back", "texture_root": texture_root,
+               "text_ink_reference": lambda: Image.new("RGB", page.size, "white")}
     for name in aug.effect_names():
         profile = {
             "name": f"probe-{name}",
@@ -237,6 +238,23 @@ def test_every_registered_effect_runs_and_records_parameters(texture_root: str) 
         recorded = result.effects[0]["params"]
         assert isinstance(recorded, dict) and recorded, name
         assert result.image.width > 0 and result.image.height > 0
+
+
+def test_bad_printer_preserves_the_paper_and_nontext_pixels() -> None:
+    paper = Image.new("RGB", (96, 64), "ivory")
+    draw = ImageDraw.Draw(paper)
+    draw.rectangle((51, 11, 80, 29), fill="firebrick")
+    printed = paper.copy()
+    ImageDraw.Draw(printed).rectangle((11, 11, 20, 18), fill="black")
+    result = aug.apply_profile(
+        printed, {"name": "P1a", "effects": [{"name": "faded_text"}]}, seed=18,
+        context={"text_ink_reference": lambda: paper},
+    )
+    reference, before, after = map(np.asarray, (paper, printed, result.image))
+    text = np.any(reference != before, axis=2)
+    assert result.applied == ["faded_text"]
+    assert np.array_equal(before[~text], after[~text])
+    assert np.any(before[text] < after[text])
 
 
 def test_configured_ranges_do_not_reach_the_recipe() -> None:
@@ -581,10 +599,36 @@ def test_flashlight_is_bright_in_the_centre_and_dark_at_the_edges() -> None:
 
 
 def test_speckle_places_soft_blobs_not_single_pixels() -> None:
-    """Distinct from the unapproved per-pixel `salt_pepper`: a speck has area."""
-    out = _run("speckle", _page(), params={"density": 0.02, "blob_px": 6}).effects[0]
-    assert "density" in out["params"]
-    assert out["params"]["density"] == 0.02
+    page = _blank_page()
+    result = _run("speckle", page, params={"count": 1, "size_px": 3, "darkness": 0.25})
+    info = result.effects[0]["params"]
+    assert info["count"] == 1
+    ((x, y, _radius),) = info["sample"]
+    out = _arr(result.image)
+    near_x = x - 1 if x > 0 else x + 1
+    assert out[y, x, 0] < out[y, near_x, 0] < _arr(page)[y, x, 0]
+
+
+def test_dust_dot_cap_covers_the_whole_profile() -> None:
+    profile = {
+        "effects": [
+            {"name": "speckle", "params": {"count": 100}},
+            {"name": "speckle", "params": {"count": 5}},
+        ]
+    }
+    result = aug.apply_profile(_blank_page(640, 910), profile, seed=3)
+    assert [entry["params"]["count"] for entry in result.effects] == [5, 0]
+    assert result.applied == ["speckle"]
+
+
+def test_digital_noise_is_subtle_and_preserves_grayscale() -> None:
+    page = _blank_page()
+    result = _run("digital_noise", page, params={"read_sigma": 0.005, "row_sigma": 0.002})
+    out = _arr(result.image)
+    delta = out - _arr(page)
+    assert 0.5 < float(delta.std()) < 2.5
+    assert np.array_equal(out[:, :, 0], out[:, :, 2])
+    assert np.abs(delta).max() <= 6
 
 
 def test_background_hue_shifts_the_page_tone(texture_root: str) -> None:
@@ -623,7 +667,7 @@ def test_the_effect_stream_is_unit_independent_by_design() -> None:
     two units cannot come from one sheet being unluckier. Per-unit variation is the job of
     the asset effects, which read ``unit_id`` themselves."""
     page = _page()
-    params = {"density": 0.02}
+    params = {"count": 3}
     first = _run("speckle", page, params=params, unit_id="u0001").effects[0]["params"]
     again = _run("speckle", page, params=params, unit_id="u0001").effects[0]["params"]
     other = _run("speckle", page, params=params, unit_id="u0002").effects[0]["params"]

@@ -154,6 +154,9 @@ Reasoning: this file's linked documents; config in `configs/content/fonts_v1.yam
 |---|---|---|
 | D71 | Replace legacy invoice, poster and website renders with itemized sales documents and designed RTL layouts. Source comic pages from the user's book screenshots for manual annotation in Gate 6. | User requested the refresh. Gate-4 review recorded in `docs/reports/2026-11-30_gate4_category_refresh.md`. |
 | D72 | Use a different clean P0 page for the faint reverse-side ink in P1a. | User requested the change. Pair within the recorded split and preserve the reverse image checksum in the recipe. |
+| D73 | Keep image descriptions off rendered pages. Replace paper noise with smooth illumination and light digital noise, with at most five dust dots on a page. | User requested a review of about ten pages per category. See `docs/reports/2026-11-30_gate4_full_category_review.md`. |
+| D74 | Generate bilingual title and figure metadata and draft Persian document VQA. Retrieve licensed ViQuAE photos semantically and cap the review figure share at 60%. | User requested a workstation sample and a full server-side acquisition option. Assign sources once per document, record chart inputs and diagram steps, and keep generated questions at `machine_proposed`. |
+| D75 | Use ordered figure and equation blocks, category-specific figure eligibility, invoice and letter stationery, display layout variants, and text-only printer fade. Add a training corpus profile and show draft VQA evidence in the gallery. | User requested the local review. The training corpus profile proposes 250,000 source pages. Bulk generation and human review are pending. See `docs/reports/2026-12-02_gate4_layout_vqa_review.md`. |
 
 ## 6. Gate-1 decisions (already approved, 2026-11-17)
 

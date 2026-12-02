@@ -25,6 +25,7 @@ import asyncio
 import random
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Protocol
 
 from persdocbench.content.gates import (
@@ -339,14 +340,16 @@ class Dispatcher:
 
     # -- batch -------------------------------------------------------------
     async def run(self, requests: Iterable[Request]) -> Stats:
-        specs = list(requests)
-        pending = [r for r in specs if not self.ledger.is_terminal(r.id)]
-        self.stats.skipped_done = len(specs) - len(pending)
+        specs = iter(requests)
+        self.stats.skipped_done = 0
         sem = asyncio.Semaphore(self.concurrency)
 
         async def guarded(req: Request) -> None:
             async with sem:
                 await self._one(req)
 
-        await asyncio.gather(*(guarded(r) for r in pending))
+        while batch := list(islice(specs, self.concurrency * 4)):
+            pending = [request for request in batch if not self.ledger.is_terminal(request.id)]
+            self.stats.skipped_done += len(batch) - len(pending)
+            await asyncio.gather(*(guarded(request) for request in pending))
         return self.stats

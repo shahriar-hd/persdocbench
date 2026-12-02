@@ -97,7 +97,8 @@ conditions:
     acquisition_path: render
   P1a:
     name: digital_degraded_photometric
-    construction: [aging, ink_bleed, show_through, uneven_illumination, jpeg_q40_75, mild_blur]
+    construction: [faded_text, aging, ink_bleed, show_through, uneven_illumination,
+                   shadow_gradient, dust_dots, jpeg_q40_75, mild_blur, digital_noise]
     pages_core: 1500
     variants_per_page: 1
     images: 1500
