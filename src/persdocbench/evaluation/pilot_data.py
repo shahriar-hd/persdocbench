@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator, ValidationError  # type: ignore[import-untyped]
+from jsonschema import (  # type: ignore[import-untyped]
+    Draft202012Validator,
+    ValidationError,
+)
 from PIL import Image
 
 
@@ -78,14 +81,18 @@ def check_render(root: Path, schema: Path, conditions: Sequence[str]) -> dict[st
         annotation_rel = recipe["annotation_file"]
         annotation_path = inside(root, annotation_rel)
         if image_path in image_paths or annotation_path in annotation_paths:
-            raise ValueError(f"Image or annotation is linked multiple times for {unit}/{condition}")
+            raise ValueError(
+                f"Image or annotation is linked multiple times for {unit}/{condition}"
+            )
         image_paths.add(image_path)
         annotation_paths.add(annotation_path)
         annotation = read_object(annotation_path)
         try:
             validator.validate(annotation)
         except ValidationError as exc:
-            raise ValueError(f"Invalid annotation {exc.json_path} in {annotation_rel}") from exc
+            raise ValueError(
+                f"Invalid annotation {exc.json_path} in {annotation_rel}"
+            ) from exc
         sha256 = file_sha256(image_path)
         if image["sha256"] != sha256 or annotation["image_sha256"] != sha256:
             raise ValueError(f"Image digest mismatch for {unit}/{condition}")
@@ -94,10 +101,9 @@ def check_render(root: Path, schema: Path, conditions: Sequence[str]) -> dict[st
             if png.format != "PNG" or png.size != expected_size:
                 raise ValueError(f"Unexpected image format or dimensions in {image_rel}")
             png.verify()
-        if (
-            annotation["page_id"] != f"{unit}_{condition}"
-            or annotation["image_size"] != list(expected_size)
-        ):
+        if annotation["page_id"] != f"{unit}_{condition}" or annotation[
+            "image_size"
+        ] != list(expected_size):
             raise ValueError(f"Annotation linkage mismatch for {unit}/{condition}")
         sidecar_digests[annotation_rel] = file_sha256(annotation_path)
         status = annotation.get("annotation_provenance", {}).get("status", "n/v")
@@ -108,9 +114,15 @@ def check_render(root: Path, schema: Path, conditions: Sequence[str]) -> dict[st
         annotations[unit][condition] = annotation_rel
 
     image_count = sum(map(len, images.values()))
-    if not images or any(set(captures) != set(conditions) for captures in images.values()):
+    if not images or any(
+        set(captures) != set(conditions) for captures in images.values()
+    ):
         raise ValueError("Each document must have every configured capture")
-    manifest_counts = (manifest["units"], manifest["images"], manifest["annotation_files"])
+    manifest_counts = (
+        manifest["units"],
+        manifest["images"],
+        manifest["annotation_files"],
+    )
     if (len(images), image_count, len(sidecar_digests)) != manifest_counts:
         raise ValueError("Recipe counts do not match the render manifest")
 
@@ -127,7 +139,10 @@ def check_render(root: Path, schema: Path, conditions: Sequence[str]) -> dict[st
             if unit in seen or unit not in images:
                 raise ValueError(f"Unexpected or duplicate label document: {unit}")
             seen.add(unit)
-            if label["images"] != images[unit] or label["annotations"] != annotations[unit]:
+            if (
+                label["images"] != images[unit]
+                or label["annotations"] != annotations[unit]
+            ):
                 raise ValueError(f"Draft label linkage mismatch: {unit}")
             label_status[label.get("review_status", "n/v")] += 1
             ids: set[str] = set()
@@ -140,7 +155,10 @@ def check_render(root: Path, schema: Path, conditions: Sequence[str]) -> dict[st
         if seen != images.keys():
             raise ValueError("Draft labels do not cover all rendered documents")
         expected_questions = manifest.get("draft_vqa_questions")
-        if expected_questions is not None and sum(question_status.values()) != expected_questions:
+        if (
+            expected_questions is not None
+            and sum(question_status.values()) != expected_questions
+        ):
             raise ValueError("Draft VQA item count does not match the render manifest")
 
     sidecar_bytes = json.dumps(sidecar_digests, sort_keys=True).encode("utf-8")
@@ -179,27 +197,38 @@ def pixel_candidates(shard: Path) -> Iterator[PixelRow]:
         names = set(parquet.schema_arrow.names)
         type_columns = [name for name in ("type", "sample_type") if name in names]
         if not type_columns or not {"text", "image"}.issubset(names):
-            raise ValueError(f"Expected page type, text and image columns in {shard.name}")
+            raise ValueError(
+                f"Expected page type, text and image columns in {shard.name}"
+            )
         id_column = next((name for name in ("sample_id", "id") if name in names), None)
         columns = [*type_columns, "text"]
         if id_column:
             columns.append(id_column)
         batches = parquet.iter_batches(batch_size=256, columns=columns)
-        for number, row in enumerate(row for batch in batches for row in batch.to_pylist()):
+        for number, row in enumerate(
+            row for batch in batches for row in batch.to_pylist()
+        ):
             if any(row[column] != "page" for column in type_columns):
                 continue
             reference = row["text"]
             if not isinstance(reference, str) or not reference.strip():
                 raise ValueError(f"Missing page reference in {shard.name} row {number}")
             source_id = row.get(id_column) if id_column else None
-            sample_id = str(source_id) if source_id not in (None, "") else f"{shard.stem}:{number}"
+            sample_id = (
+                str(source_id)
+                if source_id not in (None, "")
+                else f"{shard.stem}:{number}"
+            )
             yield PixelRow(
-                shard, number, sample_id, hashlib.sha256(reference.encode("utf-8")).hexdigest()
+                shard,
+                number,
+                sample_id,
+                hashlib.sha256(reference.encode("utf-8")).hexdigest(),
             )
 
 
 def pixel_image_digests(shard: Path, selected: dict[int, PixelRow]) -> dict[str, str]:
-    import pyarrow.parquet as pq  # type: ignore[import-untyped]
+    import pyarrow.parquet as pq
 
     digests: dict[str, str] = {}
     with closing(pq.ParquetFile(shard)) as parquet:
@@ -213,7 +242,9 @@ def pixel_image_digests(shard: Path, selected: dict[int, PixelRow]) -> dict[str,
                     cell = images[index - offset].as_py()
                     data = cell.get("bytes") if isinstance(cell, dict) else cell
                     if not isinstance(data, bytes) or not data:
-                        raise ValueError(f"Missing embedded image in {shard.name} row {index}")
+                        raise ValueError(
+                            f"Missing embedded image in {shard.name} row {index}"
+                        )
                     with Image.open(io.BytesIO(data)) as image:
                         image.load()
                     digests[selected[index].sample_id] = hashlib.sha256(data).hexdigest()
@@ -227,13 +258,16 @@ def check_persian_pixel(root: Path, count: int, seed: int) -> dict[str, Any]:
         raise ValueError("Persian Pixel sample size must be positive")
     root = root.resolve()
     shards = sorted(
-        path for path in root.rglob("page-*.parquet")
+        path
+        for path in root.rglob("page-*.parquet")
         if ".cache" not in path.relative_to(root).parts and path.is_file()
     )
     if not shards:
         raise ValueError(f"No cached Persian Pixel page shards under {root}")
     if len({path.name for path in shards}) != len(shards):
-        raise ValueError("Multiple copies of a Persian Pixel shard under the input directory")
+        raise ValueError(
+            "Multiple copies of a Persian Pixel shard under the input directory"
+        )
 
     candidates = [row for shard in shards for row in pixel_candidates(shard)]
     chosen: dict[str, PixelRow] = {}
@@ -242,7 +276,9 @@ def check_persian_pixel(root: Path, count: int, seed: int) -> dict[str, Any]:
         if len(chosen) == count:
             break
     if len(chosen) != count:
-        raise ValueError(f"Only {len(chosen)} unique page rows are available for {count} samples")
+        raise ValueError(
+            f"Only {len(chosen)} unique page rows are available for {count} samples"
+        )
 
     by_shard: dict[Path, dict[int, PixelRow]] = defaultdict(dict)
     for candidate in chosen.values():

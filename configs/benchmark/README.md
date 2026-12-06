@@ -27,6 +27,9 @@ python scripts/validate_benchmark_config.py           # also regenerates docs/da
 
 ## Pilot on the runtime server
 
+See [the workstation manual](RUN_PILOT.md) for backend setup, smoke tests,
+automatic launch, and benchmark reports.
+
 Run from the server checkout. Use the server locations of the render export and
 the existing Persian Pixel cache. The render export needs `manifest.json`,
 `recipes.jsonl`, `pages/`, `annotations/`, and the linked draft label export.

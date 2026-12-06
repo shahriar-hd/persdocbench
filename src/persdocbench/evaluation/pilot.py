@@ -48,7 +48,9 @@ def markdown_report(plan: dict[str, Any]) -> str:
         tasks = ", ".join(model["tasks"])
         if model["phase"] == "held":
             tasks = f"Held ({tasks})"
-        pixel_task = "OCR" if model["phase"] != "held" and "ocr" in model["tasks"] else "—"
+        pixel_task = (
+            "OCR" if model["phase"] != "held" and "ocr" in model["tasks"] else "—"
+        )
         title = model["checkpoint"] or model["id"]
         source = model.get("source") or f"https://huggingface.co/{model['checkpoint']}"
         lines.append(
@@ -76,19 +78,37 @@ def markdown_report(plan: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--check", action="store_true", help="validate staged dataset inputs")
-    action.add_argument("--dry-run", action="store_true", help="show model and metric plan")
-    parser.add_argument("--render", type=Path, help="server directory with the render export")
-    parser.add_argument("--persian-pixel", type=Path, help="server directory with page shards")
+    action.add_argument(
+        "--check", action="store_true", help="validate staged dataset inputs"
+    )
+    action.add_argument(
+        "--dry-run", action="store_true", help="show model and metric plan"
+    )
+    parser.add_argument(
+        "--render", type=Path, help="server directory with the render export"
+    )
+    parser.add_argument(
+        "--persian-pixel", type=Path, help="server directory with page shards"
+    )
     parser.add_argument("--config", type=Path, default=PROFILE)
     parser.add_argument("--annotation-schema", type=Path, default=ANNOTATIONS)
-    parser.add_argument("--model", action="append", help="restrict the dry run to a model ID")
-    parser.add_argument("--sample-size", type=int, help="override the Persian Pixel page count")
-    parser.add_argument("--seed", type=int, help="override the Persian Pixel sampling seed")
+    parser.add_argument(
+        "--model", action="append", help="restrict the dry run to a model ID"
+    )
+    parser.add_argument(
+        "--sample-size", type=int, help="override the Persian Pixel page count"
+    )
+    parser.add_argument(
+        "--seed", type=int, help="override the Persian Pixel sampling seed"
+    )
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
     args = parser.parse_args(argv)
-    if args.check and (not (args.render or args.persian_pixel) or args.model or args.format != "json"):
-        parser.error("--check requires an input path and emits JSON. Use --dry-run for model selection.")
+    if args.check and (
+        not (args.render or args.persian_pixel) or args.model or args.format != "json"
+    ):
+        parser.error(
+            "--check requires an input path and emits JSON. Use --dry-run for model selection."
+        )
 
     try:
         profile = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -111,12 +131,18 @@ def main(argv: list[str] | None = None) -> int:
         ]
         datasets = {
             "render": (
-                check_render(args.render, args.annotation_schema, profile["render_conditions"])
-                if args.render else None
+                check_render(
+                    args.render, args.annotation_schema, profile["render_conditions"]
+                )
+                if args.render
+                else None
             ),
             "persian_pixel": (
-                check_persian_pixel(args.persian_pixel, pixel_target["sample_size"], pixel_target["seed"])
-                if args.persian_pixel else None
+                check_persian_pixel(
+                    args.persian_pixel, pixel_target["sample_size"], pixel_target["seed"]
+                )
+                if args.persian_pixel
+                else None
             ),
         }
         plan = {

@@ -12,7 +12,11 @@ import pytest
 from PIL import Image
 
 from persdocbench.evaluation import pilot
-from persdocbench.evaluation.pilot_data import check_persian_pixel, check_render, file_sha256
+from persdocbench.evaluation.pilot_data import (
+    check_persian_pixel,
+    check_render,
+    file_sha256,
+)
 
 
 @pytest.fixture
@@ -36,18 +40,27 @@ def render(tmp_path: Path) -> Path:
     (root / sidecar_rel).write_text(json.dumps(sidecar), encoding="utf-8")
     records = {
         "manifest.json": {
-            "units": 1, "images": 1, "annotation_files": 1, "conditions": ["P0"],
+            "units": 1,
+            "images": 1,
+            "annotation_files": 1,
+            "conditions": ["P0"],
             "draft_labels": "draft-labels.jsonl",
         },
         "recipes.jsonl": {
-            "unit_id": "sample", "condition": "P0", "validation": {"ok": True},
+            "unit_id": "sample",
+            "condition": "P0",
+            "validation": {"ok": True},
             "image": {"file": image.name, "width": 8, "height": 12, "sha256": digest},
             "annotation_file": sidecar_rel,
         },
         "draft-labels.jsonl": {
-            "unit_id": "sample", "images": {"P0": image_rel}, "annotations": {"P0": sidecar_rel},
+            "unit_id": "sample",
+            "images": {"P0": image_rel},
+            "annotations": {"P0": sidecar_rel},
             "review_status": "machine_proposed",
-            "questions": [{"question_id": "sample:q1", "review_status": "machine_proposed"}],
+            "questions": [
+                {"question_id": "sample:q1", "review_status": "machine_proposed"}
+            ],
         },
     }
     for filename, record in records.items():
@@ -57,7 +70,8 @@ def render(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize("type_field", ["type", "sample_type"])
 def test_persian_pixel_samples_page_rows_and_keeps_exact_row_offsets(
-    tmp_path: Path, type_field: str,
+    tmp_path: Path,
+    type_field: str,
 ) -> None:
     buffer = io.BytesIO()
     Image.new("RGB", (8, 12), "white").save(buffer, format="PNG")
@@ -70,7 +84,9 @@ def test_persian_pixel_samples_page_rows_and_keeps_exact_row_offsets(
     ]
     path = tmp_path / "hf" / "data"
     path.mkdir(parents=True)
-    pq.write_table(pa.Table.from_pylist(rows), path / "page-00000.parquet", row_group_size=2)
+    pq.write_table(
+        pa.Table.from_pylist(rows), path / "page-00000.parquet", row_group_size=2
+    )
     (path / "sentence-00000.parquet").write_text("ignored", encoding="utf-8")
 
     checked = check_persian_pixel(tmp_path, count=2, seed=17)
@@ -86,7 +102,8 @@ def test_persian_pixel_samples_page_rows_and_keeps_exact_row_offsets(
 
 
 def test_render_audit_preserves_draft_vqa_status(
-    render: Path, schema_dir: Path,
+    render: Path,
+    schema_dir: Path,
 ) -> None:
     schema = schema_dir / "annotations.schema.json"
     checked = check_render(render, schema, ["P0"])
@@ -110,7 +127,8 @@ def test_dry_run_can_build_report_before_data_is_staged(
     assert plan["vqa_scoring"] == "pending_review_and_prompt_echo_check"
     assert plan["metrics"]["ocr"][0]["variants"] == ["strict", "L2"]
     assert {item["id"]: item["phase"] for item in plan["models"]} == {
-        "bina-koochik": "first", "baseer": "held",
+        "bina-koochik": "first",
+        "baseer": "held",
     }
 
     assert pilot.main(["--dry-run", "--model", "parisaocr", "--format", "markdown"]) == 0
