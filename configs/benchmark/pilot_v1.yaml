@@ -1,0 +1,169 @@
+id: pilot_v1
+render_conditions: [P0, P1a, P1b]
+pixel:
+  dataset: Omarrran/Persian_Pixel
+  config: page
+  sample_size: 250
+  seed: 17
+references:
+  render:
+    tokenizer: Rendered transcription once per document using the P0 capture.
+    ocr: Rendered transcription from the image-linked annotation in reading order.
+    layout: Image-linked region classes and pixel boxes.
+    reading_order: Image-linked sequence of region IDs.
+    table: Image-linked table rows, cells, and spans.
+    markdown: Document Markdown from the rendered label export.
+    vqa: Human-reviewed answers after the prompt-echo check.
+  persian_pixel:
+    ocr: Reference text from the upstream page row.
+uncertainty:
+  bootstrap_unit: document
+  bootstrap_resamples: 1000
+  confidence_level_fraction: 0.95
+metrics:
+  tokenizer:
+    - {name: fertility, unit: tokens per grapheme, direction: lower, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: round_trip, unit: fraction of references, direction: higher, variants: [strict, L2], aggregation: [macro]}
+  ocr:
+    - {name: CER, unit: edits per Unicode code point, direction: lower, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: CER_gc, unit: edits per grapheme, direction: lower, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: WER, unit: edits per word, direction: lower, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: digit_swap_rate, unit: fraction of reference digits, direction: lower, variants: [L2_digits], aggregation: [micro]}
+  layout:
+    - {name: 'mAP@0.5', unit: COCO AP fraction, direction: higher, aggregation: [class_macro]}
+    - {name: 'mAP@0.5:0.95', unit: COCO AP fraction, direction: higher, aggregation: [class_macro]}
+    - {name: 'precision/recall/F1@0.5', unit: fraction, direction: higher, aggregation: [per_class]}
+  reading_order:
+    - {name: order_edit, unit: 'edits per max(1, blocks−1)', direction: lower, aggregation: [macro]}
+    - {name: Kendall tau-b, unit: correlation, direction: higher, aggregation: [macro]}
+    - {name: block_pair_accuracy, unit: fraction of block pairs, direction: higher, aggregation: [macro]}
+  table:
+    - {name: TEDS, unit: similarity fraction, direction: higher, variants: [strict, L2], aggregation: [macro]}
+    - {name: S-TEDS, unit: similarity fraction, direction: higher, aggregation: [macro]}
+    - {name: cell_jaccard, unit: similarity fraction, direction: higher, variants: [strict, L2], aggregation: [macro]}
+  markdown:
+    - {name: PersDocBench Markdown, unit: weighted similarity, direction: higher, variants: [strict, L2], aggregation: [macro]}
+    - {name: KITAB MARS, unit: weighted similarity, direction: higher, variants: [strict, L2], aggregation: [macro]}
+  vqa:
+    - {name: exact_match, unit: fraction of questions, direction: higher, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: ANLS, unit: similarity fraction, direction: higher, variants: [strict, L2], aggregation: [micro, macro]}
+    - {name: unit_match, unit: fraction of numeric questions with units, direction: higher, aggregation: [micro]}
+    - {name: abstention_accuracy, unit: fraction of unanswerable questions, direction: higher, aggregation: [micro]}
+models:
+  bina-koochik:
+    checkpoint: Reza2kn/Bina-0.4-Koochik
+    revision: 0ee04d1b6d5ef8837b38148840590833fa43e992
+    phase: first
+    persian: documented
+    tasks: [tokenizer, ocr, markdown]
+    note: Persian-specific model. Keep the upstream full-page policy and helper versions with the run.
+  parisaocr:
+    checkpoint: givia/ParisaOCR
+    revision: d169813c3105ce83cd65a9c39d318ffba0029dee
+    source: https://github.com/givia/ParisaOCR
+    phase: first
+    persian: documented
+    tasks: [ocr]
+    note: Printed Persian pipeline. The checkpoint is the line recognizer and the page runner needs the upstream detector.
+  surya-2:
+    checkpoint: datalab-to/surya-ocr-2
+    revision: 6dc85db71f348b0c6186cdef9155b3e68ba7ab44
+    phase: first
+    persian: documented
+    tasks: [ocr, layout, reading_order, table]
+    note: The card reports Persian OCR on its internal benchmark. Layout and table helpers need their own pins. Modified OpenRAIL-M applies to the weights.
+  paddleocr-vl:
+    checkpoint: PaddlePaddle/PaddleOCR-VL
+    revision: dae2996584399c9fb7eabfeecf8acd2c7cae95b7
+    phase: first
+    persian: n/v
+    tasks: [tokenizer, ocr, layout, reading_order, table, markdown]
+    note: Test the original checkpoint with the full page pipeline. Its published script examples include Arabic.
+  qwen3.5-2b:
+    checkpoint: Qwen/Qwen3.5-2B
+    revision: 15852e8c16360a2fea060d615a32b45270f8a8fc
+    phase: first
+    persian: n/v
+    tasks: [tokenizer, ocr, markdown, vqa]
+    note: General multimodal OCR and VQA baseline. Persian OCR and VQA results are n/v.
+  nuqta:
+    checkpoint: SalahALHaismawi/Nuqta-Arabic-OCR-0.8B
+    revision: a82bd43ace70f6bc3139a65e671541b6245a7ca6
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, markdown]
+    note: Arabic specialist derived from Qwen3.5-0.8B.
+  dots-mocr:
+    checkpoint: dots-studio/dots.mocr
+    revision: 7c53434cd403d2e7f5f1d745eb2a2467a6473423
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, layout, reading_order, table, markdown]
+  granite-docling-v2:
+    checkpoint: ibm-granite/granite-docling-v2-2b
+    revision: 1188de9c73d1944d15bbd03ea8691fffe9d1ac09
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, layout, reading_order, table, markdown]
+    note: Multilingual DocLang parser. The card names Arabic among its evaluation languages.
+  ovisocr3:
+    checkpoint: ATH-MaaS/OvisOCR3
+    revision: 5b252386ba615bd464a5a26597560eaba87dae5c
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, layout, reading_order, table, markdown, vqa]
+  xiaomi-ocr-0:
+    checkpoint: xiaomi-research/Xiaomi-OCR-0
+    revision: bbd8cf8d21f256b3644b44cb860f3a7cecb93c30
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, markdown, vqa]
+    note: The card documents document parsing and OCR-oriented VQA. Persian is unverified.
+  glm-ocr:
+    checkpoint: zai-org/GLM-OCR
+    revision: 2e85a62840ccac27daa451df36c736c4636b8628
+    phase: second
+    persian: unlisted
+    tasks: [tokenizer, ocr, layout, reading_order, table, markdown]
+    note: The listed languages omit Persian. The full pipeline uses PP-DocLayoutV3.
+  minicpm-ocr:
+    checkpoint: openbmb/MiniCPM-OCR-1.0
+    revision: 883ca368d17335b9ce5aa6fef4d000ef0684fcaa
+    phase: second
+    persian: unlisted
+    tasks: [tokenizer, ocr, table, markdown]
+    note: The model card tags Chinese and English.
+  deepseek-ocr-2:
+    checkpoint: deepseek-ai/DeepSeek-OCR-2
+    revision: aaa02f3811945a91062062994c5c4a3f4c0af2b0
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, layout, markdown]
+    note: The Hub lists 3.39 billion stored weights (T4 metadata). Persian coverage is unverified.
+  qwen3.5-0.8b:
+    checkpoint: Qwen/Qwen3.5-0.8B
+    revision: 2fc06364715b967f1860aea9cf38778875588b17
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, markdown, vqa]
+  qwen3.5-4b:
+    checkpoint: Qwen/Qwen3.5-4B
+    revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+    phase: second
+    persian: n/v
+    tasks: [tokenizer, ocr, markdown, vqa]
+  ocria-nano-1:
+    checkpoint: llamaindex/OCRia-nano-1
+    revision: fcc83535ef41d3d67684cec5878c29a3d880e976
+    phase: second
+    persian: n/v
+    tasks: [ocr, layout, reading_order, table, markdown]
+    note: LlamaIndex's CPU pipeline documents an RTL recognizer for Arabic and Hebrew. Custom weights license.
+  baseer:
+    checkpoint: null
+    revision: null
+    source: https://arxiv.org/abs/2509.18174v1
+    phase: held
+    persian: n/v
+    tasks: [ocr, markdown]
+    note: Original Misraj paper checkpoint and weights license are n/v. Baseer__Nakba is a separate Arabic handwriting adaptation.
