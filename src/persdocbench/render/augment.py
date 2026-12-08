@@ -585,7 +585,9 @@ def eff_perspective_warp(
         resample=Image.Resampling.BICUBIC,
     )
     st.arr = _to_arr(img)
-    return {"amount": round(amount, 5), "corner_jitter_px": np.round(jitter, 2).tolist()}
+    output_from_source = np.linalg.inv(np.append(coeffs, 1.0).reshape(3, 3))
+    return {"amount": round(amount, 5), "corner_jitter_px": np.round(jitter, 2).tolist(),
+            "output_from_source": output_from_source.tolist()}
 
 
 def eff_page_curl(
@@ -611,6 +613,7 @@ def eff_page_curl(
         "amplitude_px": round(amplitude, 3),
         "shade": round(shade, 4),
         "direction": "left" if direction < 0 else "right",
+        "phase_rad": round(phase, 8),
     }
 
 

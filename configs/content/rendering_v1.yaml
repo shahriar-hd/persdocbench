@@ -67,6 +67,7 @@ proposed:
     figure_area_share: {min: 0.08, max: 0.34}   # of the page, when a page has a figure
     figure_width_pct: {single_column: [30, 60], multi_column: [75, 100]}
     minimum_content_fill: 0.60
+    fixed_paper_domains: [administrative_letter, court_judgment, financial_invoice, form_government, legal_contract]
     table_row_range: {min: 2, max: 14}
   variation:
     # Per-page typographic variation (render/style.py). Two reasons it is an axis rather
@@ -94,8 +95,7 @@ proposed:
       texture: old/zilber_ocr/data/texture
       signature: old/zilber_ocr/data/UTSig
       logos: old/zilber_ocr/data/thesvg
-    logos_used: false           # a real brand mark on a synthetic letter asserts an
-                                # endorsement that does not exist (see real_images.never)
+    logos_used: true
     logos_licences_admitted: [CC0-1.0, MIT, Apache-2.0]
     texture_max_dark_share: 0.02
     usage: {texture: coarse_illumination_field, signature: genuine_only}
@@ -201,10 +201,8 @@ proposed:
       `kind_by_domain` is the domain's primary kind and the value the matrix declares;
       the renderer rotates through per-domain pools so a second figure slot differs from
       the first (render/figures.py DOMAIN_FIGURE_POOL, checked by the validator).
-      `emblem` is a drawn generic mark: the local `thesvg` copy holds real brand logos
-      under CC0/MIT/Apache licences, and none of them is ever placed on a page (see
-      `real_images.never`): a synthetic Persian letter carrying a real company's mark
-      would assert an endorsement that does not exist.
+      `emblem` is a drawn generic mark. Stationery may use a distinct licensed PNG
+      from the local TheSVG inventory with its own attribution record.
   profiles:
     P0:
       benchmark_construction: []

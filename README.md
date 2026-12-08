@@ -106,13 +106,39 @@ uv run scripts/contentd.py start --units 12 --domain educational --seed 40 \
 uv run scripts/contentd.py status
 ```
 
-Accepted JSONL includes `title` and `title_en`, ordered content blocks, and
-Persian `questions` grounded in visible block IDs. Figure blocks carry their kind,
+Accepted JSONL includes `title` and `title_en`, ordered content blocks and
+model-authored Persian VQA in `llm_questions`. Each model answer is a JSON
+integer, float, boolean or short string with evidence in a printed block.
+Rendering adds questions about the printed title, the actual figure count and
+visually verified photo subjects. Figure blocks carry their kind,
 placement, English search description, and optional printed caption. Chart data,
 diagram nodes and edges, and equation LaTeX travel with their blocks. Questions
 carry `machine_proposed` status pending human review. The run directory contains
 worker shards, the request ledger and rejects. Use
 `scripts/probe_nvidia_models.py --help` for a small model probe from your laptop.
+
+Freeze the request plan after selecting the NVIDIA model from the probe. The
+plan records each unit, the prompt digests, model order and configuration hashes.
+`--from-plan` reconstructs and checks the same prompts before the client opens
+a connection. Use the same checkout to replay the plan.
+
+```sh
+# Prepare the approved benchmark core plan offline.
+uv run scripts/generate_content.py --profile benchmark --dry-run \
+  --out data/interim/gen/benchmark-plan
+
+# Start only when the benchmark batch has been approved.
+uv run scripts/contentd.py start --from-plan data/interim/gen/benchmark-plan \
+  --run-dir data/interim/gen/benchmark-generation --workers 1 --concurrency 4
+
+# Resume that same worker directory after interruption.
+uv run scripts/contentd.py start --resume --from-plan data/interim/gen/benchmark-plan \
+  --run-dir data/interim/gen/benchmark-generation --workers 1 --concurrency 4
+```
+
+The worker recovers durable JSONL answers, skips completed requests and reopens
+transient failures on resume. Rejections are retained for review. Inspect the
+worker manifest's `unfinished` count for units that still need transport work.
 
 For a local image pilot, pass `--rows sample.jsonl --limit 8` to
 `scripts/fetch_viquae.py`. Each JSONL line contains `split` and `row` from the
@@ -150,9 +176,18 @@ endpoint and content gates. The profile takes task coverage from KITAB-Bench.
 Use `render_pages.py --jobs 4 --draft-labels` with the source run and output path.
 Select the conditions needed for the corpus with `--conditions`. The renderer
 writes `draft-labels.jsonl` with image paths, visible Markdown, block geometry in
-PDF points and draft questions. `scripts/build_render_gallery.py --render YOUR_RENDER`
-shows the page images, questions, answers and evidence. To request longer prose
-after fit review, repeat the generation plan with `--expand-from
+PDF points and draft questions. It also exports per-image layouts in
+`annotations/`, with paragraph and line text, table-cell boxes, reading order,
+figures and other visible regions in the image's pixel coordinates. `--overlays`
+adds a clean-page overlay for visual review. `scripts/build_render_gallery.py
+--render YOUR_RENDER` links the annotations and shows questions, answers and
+evidence. The render also writes `nvidia-vqa.jsonl` with the saved provider
+responses and the typed questions that match the visible page. To regenerate
+model questions for an existing source run, use `scripts/refresh_vqa.py --run
+YOUR_RUN --layout YOUR_RENDER/draft-labels.jsonl --out REFRESHED_RUN`, then render
+`REFRESHED_RUN`. Reuse the same output directory and inputs to resume a refresh.
+
+To request longer prose after fit review, repeat the generation plan with `--expand-from
 YOUR_RENDER/needs-more-text.jsonl` and a new generation output directory. Review
 the accepted replacement records before merging them into the source run.
 

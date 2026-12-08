@@ -158,6 +158,8 @@ class RealImage:
     dataset_revision: str = ""
     dataset_split: str = ""
     dataset_row_id: str = ""
+    visible_object_fa: str = ""
+    subject_verified_by: str = ""
 
     def __post_init__(self) -> None:
         if self.licence not in ALLOWED_LICENCES:
@@ -432,6 +434,8 @@ def record_from_dict(data: dict[str, Any]) -> RealImage:
         dataset_revision=str(data.get("dataset_revision") or ""),
         dataset_split=str(data.get("dataset_split") or ""),
         dataset_row_id=str(data.get("dataset_row_id") or ""),
+        visible_object_fa=str(data.get("visible_object_fa") or ""),
+        subject_verified_by=str(data.get("subject_verified_by") or ""),
     )
 
 

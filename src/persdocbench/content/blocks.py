@@ -764,6 +764,7 @@ def decode(raw: str, labels: dict[str, str] | None = None) -> tuple[dict[str, An
         "title": next((b.text for b in blocks if b.type == "title" and b.text), ""),
         "title_en": _as_str(payload.get("title_en")),
         "questions": payload.get("questions"),
+        "facts": payload.get("facts"),
         "blocks": [b.to_dict() for b in blocks],
         "has_table": any(b.type == "table" and (b.header or b.rows) for b in blocks),
         "has_figure": any(b.type == "figure" for b in blocks),

@@ -1,6 +1,44 @@
 # Run the Persian benchmark on the lab workstation
 
-## Copy the handoff folder
+## Windows with Conda and Spyder
+
+Copy `artifacts/run_benchmark_conda.py` to the workstation, open it in Spyder,
+and press **F5**. This copy carries the project source and benchmark test
+fixtures. It creates or reuses the `persdocbench` Conda environment, creates new
+environments with Python 3.12, and installs the project and test dependencies
+before running pytest. Spyder can stay in its current environment. Watch the
+installation and test output in its console.
+
+If Spyder cannot find Conda, set `CONDA_EXE` at the top of the script to its
+full path, such as `r"C:\Users\you\miniconda3\Scripts\conda.exe"`. You can also
+run `python run_benchmark_conda.py` from Anaconda Prompt.
+
+The default `MODE = "tests"` uses the embedded fixtures. For the dataset check,
+extract the existing handoff next to the script or set the two dataset paths
+in the script. Then use:
+
+```python
+MODE = "preflight"
+RENDER_DIR = r"C:\Bench\persdocbench-pilot\data\render"
+PERSIAN_PIXEL_DIR = r"C:\Bench\persdocbench-pilot\data\persian_pixel"
+```
+
+Persian Pixel needs only the staged `page-00006.parquet` shard for the
+250-page OCR sample. The preflight report goes to
+`artifacts/benchmark-pilot/preflight.json` beside the launcher by default.
+
+For inference, install the chosen model backend into `persdocbench` from
+Anaconda Prompt. For example, after installing the workstation's PyTorch build:
+
+```bat
+conda run -n persdocbench python -m pip install "transformers>=5.23" huggingface-hub
+```
+
+Set `MODE = "smoke"` or `MODE = "live"` and use
+`BENCHMARK_ARGS = ["--model", "qwen3.5-2b"]` to select a model. Model runtimes
+must have Windows-compatible dependencies.
+
+## Linux with Bash
 
 Copy the entire `persdocbench-pilot-*` folder to the workstation. It contains
 the benchmark code, tests, and existing datasets in the locations expected by

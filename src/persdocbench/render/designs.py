@@ -64,6 +64,35 @@ POSTER_CSS = """
 .poster-copy-grid .poster-copy .role-body_copy { grid-column: span 2; }
 .poster-copy-rail .poster-copy { width: 76%; margin-inline-start: auto; border-inline-end: 3pt solid var(--accent); padding-inline-end: 9pt; }
 .poster-hero { padding-block: var(--hero-pad); }
+.poster-stack .poster-head { border:0; text-align:center; padding:18pt 12pt; }
+.poster-stack .doc-title { font-size:calc(var(--hero-type) * 1.12); text-align:center; }
+.poster-stack .poster-copy { width:auto; margin-left:0; margin-right:0;
+    padding-left:8%; padding-right:8%; text-align:center; }
+.poster-columns { display:flex; gap:14pt; align-items:stretch; }
+.poster-columns .poster-rail { flex:0 0 var(--hero-width); background:var(--accent); padding:12pt 7pt; border-radius:0 40pt 4pt 0; }
+.poster-columns .poster-rail figure { width:100%; margin:auto; }
+.poster-columns .poster-main { flex:1; min-width:0; }
+.poster-columns .poster-head { padding-top:5pt; }
+.poster-cover .poster-hero { position:relative; display:block; padding:0; }
+.poster-cover .poster-head { position:relative; width:75%; box-sizing:border-box; border:0; padding:16pt 13pt; }
+.poster-cover-with-photo .poster-head { color:white; background:#141b25e8; }
+.poster-cover-with-photo .doc-subtitle { color:white; }
+.poster-cover .poster-backdrop { position:absolute; top:0; right:0; bottom:0; left:0; overflow:hidden; }
+.poster-cover .poster-backdrop figure { position:absolute; top:0; right:0; bottom:0; left:0; margin:0; width:100%; height:100%; }
+.poster-cover .poster-backdrop img { width:100%; height:100%; max-height:none; object-fit:cover; }
+.poster-cover .poster-copy { background:var(--pale); padding:8pt 12pt; }
+.poster-ribbon .poster-head { border:0; border-inline-start:9pt solid var(--accent); padding:12pt 14pt; }
+.poster-ribbon .poster-copy { padding:6pt 12pt; background:var(--wash); }
+.poster-ribbon .poster-details { display:flex; justify-content:space-between; gap:9pt; margin-top:9pt; }
+.poster-ribbon .poster-details>* { flex:1; padding:5pt 8pt; border-bottom:2pt solid var(--accent); }
+.poster-art-first .poster-panorama { background:var(--accent); padding:8pt; }
+.poster-art-first .poster-panorama figure { width:92%; }
+.poster-art-first .poster-head { border-top:0; border-bottom:2pt solid var(--accent); padding:8pt 0; }
+.poster-shape { position:absolute; width:43%; height:85pt; z-index:-1; inset-inline-end:0; top:1pt; background:var(--wash); }
+.poster-shape-arc { border-radius:0 48pt 48pt 0; }
+.poster-shape-wedge { transform:skewX(-18deg); }
+.poster-shape-disc { width:90pt; height:90pt; border-radius:50%; }
+.poster-art-split .poster-hero, .poster-art-first .poster-hero { display:block; }
 """
 
 WEBSITE_CSS = """
@@ -218,6 +247,7 @@ def choose_design(
         "hero-type": f"{type_scale:.2f}em",
         "hero-pad": ("6pt", "12pt", "18pt")[geometry],
         "grid-count": str(arrangement + 1),
+        "shape": ("arc", "wedge", "disc")[geometry],
     }
 
 
@@ -239,11 +269,16 @@ def design_css(template: str, style: Mapping[str, Any]) -> str:
         "body { color: var(--ink); }"
     )
     if template == POSTER:
-        gradient = (
-            f"radial-gradient(circle at 8% 91%, {design['pale']} 0%, transparent 48%),"
-            f" radial-gradient(circle at 91% 9%, {design['wash']} 0%, transparent 50%),"
-            f" linear-gradient(145deg, {design['pale']}, {design['wash']})"
-        )
+        pale, wash = design["pale"], design["wash"]
+        gradients = {
+            "poster-vertical": f"radial-gradient(ellipse at 35% 22%, white 0%, {pale} 46%, {wash} 100%)",
+            "poster-art-split": f"linear-gradient(100deg,{wash} 0%,{wash} 24%,{pale} 24%,white 100%)",
+            "poster-gallery": f"linear-gradient(140deg,{wash},{pale} 55%,white 100%)",
+            "poster-art-first": f"linear-gradient(0deg,{wash} 0%,{pale} 49%,white 100%)",
+            "poster-banded": f"linear-gradient(65deg,{pale} 0%,{pale} 62%,{wash} 62%)",
+            "poster-frame": f"radial-gradient(circle at 82% 11%,{wash} 0%,{pale} 55%,white 100%)",
+        }
+        gradient = gradients[design["layout"]]
         heading_family = design.get("heading_family")
         heading_url = design.get("heading_url")
         heading_css = ""
@@ -287,13 +322,31 @@ def compose(
             mark += f'<img src="{escape(str(emoji), quote=True)}" alt="">'
         mark += "</span>"
         photos = take(types=("figure",))
-        return (
-            f'<main class="design-poster {layout} {classes}"><div class="poster-hero">'
-            f'<header class="poster-head">{mark}{head}</header>'
-            + (f'<div class="poster-pictures">{photos}</div>' if photos else "")
-            + f'</div><section class="poster-copy">{rest()}'
-            "</section></main>"
-        )
+        header = f'<header class="poster-head">{mark}{head}</header>'
+        shape = escape(str(style.get("shape") or "arc"), quote=True)
+        ornament = f'<div class="poster-shape poster-shape-{shape}" aria-hidden="true"></div>'
+        details = take("event_details", "fine_print") if layout == "poster-banded" else ""
+        copy = f'<section class="poster-copy">{rest()}</section>'
+        if layout == "poster-art-split":
+            rail = f'<aside class="poster-rail">{photos}</aside>' if photos else ""
+            content = f'<div class="poster-columns">{rail}<div class="poster-main">{header}{copy}</div></div>'
+        elif layout == "poster-gallery":
+            art = f'<div class="poster-backdrop">{photos}</div>' if photos else ""
+            cover = "poster-cover poster-cover-with-photo" if photos else "poster-cover"
+            content = f'<div class="{cover}"><div class="poster-hero">{art}{header}</div>{copy}</div>'
+        elif layout == "poster-art-first":
+            art = f'<div class="poster-panorama">{photos}</div>' if photos else ""
+            content = art + header + copy
+        elif layout == "poster-banded":
+            art = f'<div class="poster-pictures">{photos}</div>' if photos else ""
+            content = f'<div class="poster-ribbon">{header}{art}{copy}<div class="poster-details">{details}</div></div>'
+        elif layout == "poster-frame":
+            art = f'<div class="poster-pictures">{photos}</div>' if photos else ""
+            content = ornament + header + art + copy
+        else:
+            art = f'<div class="poster-pictures">{photos}</div>' if photos else ""
+            content = f'<div class="poster-stack">{ornament}{header}{copy}{art}</div>'
+        return f'<main class="design-poster {layout} {classes}">{content}</main>'
     if template == WEBSITE:
         nav = take("nav_header")
         intro = take("hero_section")
@@ -333,7 +386,7 @@ def compose(
     signatures = take("signatures")
     brand = ""
     if seller and (logo := style.get("logo_src")):
-        brand = f'<div class="invoice-brand">{_picture(logo)}{seller}</div>'
+        brand = f'<div class="invoice-brand">{_picture(logo, "logo")}{seller}</div>'
         seller = ""
     if stamp := style.get("stamp_src"):
         positions = [match.start() for match in re.finditer("</li>", signatures)]
@@ -355,7 +408,9 @@ def compose(
 
 
 def _picture(src: Any, cls: str = "") -> str:
-    return f'<img class="{cls}" src="{escape(str(src), quote=True)}" alt="">'
+    identity = {"logo": "decor-logo", "holder-stamp": "decor-stamp"}.get(cls)
+    identifier = f' id="{identity}"' if identity else ""
+    return f'<img{identifier} class="{cls}" src="{escape(str(src), quote=True)}" alt="">'
 
 
 def invoice_stamp_holder(blocks: list[dict[str, Any]]) -> int | None:
@@ -373,7 +428,7 @@ def compose_letter(parts: list[tuple[str, str, str]], design: Mapping[str, Any])
     signoff = "".join(html for role, _, html in parts if role == "signatory_block")
     middle = "".join(html for role, btype, html in parts if role not in fixed_roles and btype not in {"title", "subtitle"})
     title = "".join(html for _, btype, html in parts if btype in {"title", "subtitle"})
-    logo = _picture(design["logo_src"]) if design.get("logo_src") else ""
+    logo = _picture(design["logo_src"], "logo") if design.get("logo_src") else ""
     stamp = _picture(design["stamp_src"], "holder-stamp") if design.get("stamp_src") else ""
     label = escape(str(design.get("layout") or ""), quote=True)
     return (

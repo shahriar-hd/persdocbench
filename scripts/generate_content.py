@@ -41,7 +41,7 @@ import random
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -86,7 +86,12 @@ from persdocbench.content.nvidia import (  # noqa: E402
     NvidiaClient,
     ParamRejected,
 )
-from persdocbench.content.questions import PERSIAN_LETTER, draft_questions  # noqa: E402
+from persdocbench.content.questions import (  # noqa: E402
+    PERSIAN_LETTER,
+    combine_questions,
+    typed_questions,
+    validated_model_questions,
+)
 from persdocbench.render.document_graphics import graphics_for_document  # noqa: E402
 
 GEN = ROOT / "configs" / "content" / "generation_v1.yaml"
@@ -502,6 +507,8 @@ def build_prompt(
             "داشته باشد. دادهٔ تصویر و فرمول را تنها در عضو مخصوص آن بگذارید."
         )
         json_line += "\n" + str(prm["document_metadata_contract"])
+        json_line += "\n" + str(prm["vqa_contract"])
+        json_line += "\n" + str(prm["vqa_evidence_contract"])
         if rule := prm.get("question_rules", {}).get(unit.domain):
             json_line += "\n" + str(rule)
         if unit.image_topic:
@@ -596,6 +603,7 @@ class Writer:
     shard_size: int
     accepted: int = 0
     rejects: int = 0
+    completed_units: set[str] = field(default_factory=set, init=False)
     _shard: int = 0
     _in_shard: int = 0
 
@@ -604,11 +612,50 @@ class Writer:
         shards = sorted((self.out_dir / "shards").glob("shard-*.jsonl"))
         if shards:
             self._shard = int(shards[-1].stem.removeprefix("shard-"))
-            with shards[-1].open(encoding="utf-8") as handle:
-                self._in_shard = sum(bool(line.strip()) for line in handle)
+            with shards[-1].open("rb") as handle:
+                self._in_shard = sum(line.endswith(b"\n") and bool(line.strip()) for line in handle)
 
     def _path(self) -> Path:
         return self.out_dir / "shards" / f"shard-{self._shard:04d}.jsonl"
+
+    def recover(self, ledger: Ledger) -> None:
+        for path in [*sorted((self.out_dir / "shards").glob("shard-*.jsonl")), self.out_dir / "rejects.jsonl"]:
+            if not path.is_file():
+                continue
+            rejected = path.name == "rejects.jsonl"
+            with path.open("rb+") as handle:
+                while True:
+                    position = handle.tell()
+                    line = handle.readline()
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        if line.endswith(b"\n"):
+                            raise
+                        handle.seek(position)
+                        handle.truncate()
+                        break
+                    if not line.endswith(b"\n"):
+                        handle.write(b"\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        if path == self._path():
+                            self._in_shard += 1
+                    rid = entry.get("request_id")
+                    if entry.get("unit_id"):
+                        self.completed_units.add(str(entry["unit_id"]))
+                    if not rid or ledger.is_terminal(rid):
+                        continue
+                    previous = ledger.get(rid)
+                    attempts = previous.attempts if previous else 1
+                    if rejected:
+                        ledger.mark_rejected(rid, attempts=attempts, reason=str(entry.get("reason") or "recovered"))
+                    else:
+                        ledger.mark_ok(rid, attempts=attempts, output_sha256=entry["text_sha256"], usage=entry.get("usage"))
 
     def accept(self, record: dict[str, object]) -> None:
         if self._in_shard >= self.shard_size:
@@ -620,6 +667,7 @@ class Writer:
             os.fsync(fh.fileno())
         self._in_shard += 1
         self.accepted += 1
+        self.completed_units.add(str(record["unit_id"]))
 
     def reject(self, record: dict[str, object]) -> None:
         with (self.out_dir / "rejects.jsonl").open("a", encoding="utf-8") as fh:
@@ -627,13 +675,45 @@ class Writer:
             fh.flush()
             os.fsync(fh.fileno())
         self.rejects += 1
+        self.completed_units.add(str(record["unit_id"]))
 
 
 def _config_hashes() -> dict[str, str]:
     out = {}
-    for p in (GEN, REG, PRM):
+    for p in (GEN, REG, PRM, TRAINING):
         out[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
+
+
+def file_digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def restore_plan(path: Path, manifest: dict, reg: dict, prm: dict) -> list[Unit]:
+    requests = path / "requests.jsonl"
+    if manifest.get("schema_version") != 1 or manifest.get("config_sha256") != _config_hashes():
+        raise ValueError("prompt or generation configuration differs from the frozen plan")
+    if file_digest(Path(__file__)) != manifest.get("generator_sha256"):
+        raise ValueError("generator code differs from the frozen plan")
+    if file_digest(requests) != manifest.get("requests_sha256"):
+        raise ValueError("request plan file digest differs from its manifest")
+    units, seen = [], set()
+    with requests.open(encoding="utf-8") as handle:
+        for line in handle:
+            row = json.loads(line)
+            unit = Unit(**{key: row[key] for key in Unit.__dataclass_fields__ if key in row})
+            if unit.unit_id in seen or unit.domain not in reg["domains"] or reg["domains"][unit.domain].get("manual_source"):
+                raise ValueError(f"duplicate or unsupported unit {unit.unit_id!r}")
+            system, user = build_prompt(unit, reg, prm, json_mode=manifest["format"] == "json")
+            if (row.get("system_sha256") != text_sha256(system) or row.get("user_sha256") != text_sha256(user)
+                or row.get("model_candidates") != manifest["model_candidates"]):
+                raise ValueError(f"prompt or model order changed for {unit.unit_id!r}")
+            units.append(unit)
+            seen.add(unit.unit_id)
+    if len(units) != manifest.get("units"):
+        raise ValueError("request count differs from the frozen plan")
+    return units
 
 
 def _read_env() -> None:
@@ -670,6 +750,7 @@ async def dispatch(
     client = NvidiaClient(base_url=gen["provider"]["base_url"], timeout=request_timeout)
     ledger = Ledger(out_dir / "ledger.jsonl")
     writer = Writer(out_dir=out_dir, shard_size=int(gen["dispatch"]["shard_size"]))
+    writer.recover(ledger)
 
     params = {
         "temperature": gen["generation"]["temperature"],
@@ -763,10 +844,12 @@ async def dispatch(
         payload["blocks"] = kept
         payload["has_figure"] = bool(good_figures)
         text = flatten_text(kept)
-        payload["questions"], evidence_roles = draft_questions(
-            str(req.meta["unit_id"]), payload["questions"], payload["blocks"]
-        )
-        payload["question_evidence_roles"] = evidence_roles
+        uid = str(req.meta["unit_id"])
+        derived = typed_questions(uid, payload["facts"], payload["blocks"])
+        authored = validated_model_questions(payload["questions"], payload["blocks"], model=req.model)
+        payload["llm_questions"] = authored
+        payload["questions"] = combine_questions(uid, derived, authored)
+        payload["question_evidence_roles"] = {answer["fact_kind"] for answer in derived}
         return text, payload
 
     def check_payload(payload: dict[str, Any], req: Request) -> list[str]:
@@ -776,8 +859,8 @@ async def dispatch(
             return ["missing_persian_title"]
         if not payload["title_en"] or find_echo(payload["title_en"]):
             return ["missing_english_title"]
-        if len(payload["questions"]) < 2:
-            return ["insufficient_grounded_questions"]
+        if not payload["llm_questions"]:
+            return ["missing_grounded_model_vqa"]
         if req.meta["domain"] == "administrative_letter" and (
             {"subject", "date"} - payload["question_evidence_roles"]
         ):
@@ -866,6 +949,8 @@ async def dispatch(
                         "title": payload["title"],
                         "title_en": payload["title_en"],
                         "questions": payload["questions"],
+                        "llm_questions": payload["llm_questions"],
+                        "facts": payload["facts"],
                         "provider_output": payload["provider_output"],
                     }
                     if resp.payload
@@ -918,7 +1003,14 @@ async def dispatch(
             on_ok=on_ok,
             on_reject=on_reject,
         )
-        stats = await disp.run(make(unit, model) for unit in remaining.values())
+        def pending_requests(selected: Iterable[Unit], selected_model: str) -> Iterable[Request]:
+            for unit in selected:
+                request = make(unit, selected_model)
+                if resume:
+                    ledger.retry_transient(request.id)
+                yield request
+
+        stats = await disp.run(pending_requests(remaining.values(), model))
         rounds.append({"model": model, "requests": len(remaining), **stats.summary()})
 
         # Which units are still eligible for the next model?
@@ -939,6 +1031,7 @@ async def dispatch(
                     "ModelUnavailable",
                     "ModelUnsupported",
                     "ParamRejected",
+                    "malformed:",
                     "fatal:",
                     "404",
                     "400",
@@ -955,6 +1048,7 @@ async def dispatch(
         "rounds": rounds,
         "accepted": writer.accepted,
         "rejected": writer.rejects,
+        "unfinished": sum(unit.unit_id not in writer.completed_units for unit in units),
         "keys": pool.snapshot(),
         "ledger": ledger.counts(),
         "slept_seconds": round(pool.slept_seconds, 1),
@@ -1135,8 +1229,19 @@ def main(argv: list[str] | None = None) -> int:
         help="provider output format (default json: D46). text = legacy free prose",
     )
     ap.add_argument("--dry-run", action="store_true", help="write the plan, send nothing")
+    ap.add_argument("--from-plan", type=Path, help="replay an offline request plan directory")
     args = ap.parse_args(argv)
 
+    frozen = None
+    if args.from_plan:
+        if any((args.count, args.limit, args.domain, args.only_domain, args.only_unit, args.subject_field,
+                args.register, args.image_topic, args.figure_rate is not None, args.figure_kind, args.expand_from, args.model)):
+            ap.error("--from-plan already fixes the units, prompts and model candidates")
+        try:
+            frozen = json.loads((args.from_plan / "request-plan.json").read_text(encoding="utf-8"))
+            args.profile, args.format, args.seed = (frozen[key] for key in ("profile", "format", "seed"))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            ap.error(f"cannot read frozen request plan: {exc}")
     gen = yaml.safe_load(GEN.read_text(encoding="utf-8"))
     reg = yaml.safe_load(REG.read_text(encoding="utf-8"))
     prm = yaml.safe_load(PRM.read_text(encoding="utf-8"))
@@ -1172,12 +1277,17 @@ def main(argv: list[str] | None = None) -> int:
         register=args.register,
         image_topics=tuple(args.image_topic),
         prefix="train_" if args.profile == "training" else "",
-    )
+    ) if frozen is None else []
+    if frozen is not None:
+        try:
+            units = restore_plan(args.from_plan, frozen, reg, prm)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            ap.error(f"cannot replay request plan: {exc}")
     units = [u for u in units if not reg["domains"][u.domain].get("manual_source")]
     figure_rate = args.figure_rate if args.figure_rate is not None else (1.0 if args.figure_kind else 0.65)
     if not 0 <= figure_rate <= 1:
         ap.error("--figure-rate must be between 0 and 1")
-    if args.format == "json":
+    if args.format == "json" and frozen is None:
         units = visual_plan(units, seed=args.seed, rate=figure_rate, kind=args.figure_kind)
     if args.only_domain:
         # Dispatch filter, applied *after* the plan is built: --domain changes the plan
@@ -1216,15 +1326,21 @@ def main(argv: list[str] | None = None) -> int:
         else ROOT / "data" / "interim" / "gen" / stamp
     )
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.from_plan and args.from_plan.resolve() == out_dir:
+        ap.error("select a separate --out directory for results")
 
-    models = [args.model] if args.model else list(gen["provider"]["model_candidates"])
+    models = list(frozen["model_candidates"]) if frozen is not None else (
+        [args.model] if args.model else list(gen["provider"]["model_candidates"])
+    )
     never = set(gen["provider"].get("never_use") or [])
     clash = [m for m in models if m in never]
     if clash:
         raise SystemExit(f"model(s) in provider.never_use: {clash}")
 
     # plan first, always: a run that dies must still say what it asked for
-    with (out_dir / "requests.jsonl").open("w", encoding="utf-8") as fh:
+    requests = out_dir / "requests.jsonl"
+    pending_requests = requests.with_suffix(".tmp")
+    with pending_requests.open("w", encoding="utf-8") as fh:
         for unit in units:
             system, user = build_prompt(unit, reg, prm, json_mode=args.format == "json")
             row = {
@@ -1235,6 +1351,20 @@ def main(argv: list[str] | None = None) -> int:
                 "prompt_chars": len(system) + len(user),
             }
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    plan_path = out_dir / "request-plan.json"
+    request_plan = {
+        "schema_version": 1, "profile": args.profile, "format": args.format, "seed": args.seed,
+        "config_sha256": _config_hashes(), "requests_sha256": file_digest(pending_requests),
+        "model_candidates": models, "units": len(units), "generator_sha256": file_digest(Path(__file__)),
+    }
+    if ((args.resume or (out_dir / "ledger.jsonl").is_file()) and plan_path.is_file()
+        and json.loads(plan_path.read_text(encoding="utf-8")) != request_plan):
+        pending_requests.unlink()
+        ap.error("the existing results directory has a different worker plan")
+    pending_requests.replace(requests)
+    pending_plan = plan_path.with_suffix(".tmp")
+    pending_plan.write_text(json.dumps(request_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending_plan.replace(plan_path)
 
     by_domain = Counter(u.domain for u in units)
     by_register = Counter(u.register for u in units)
@@ -1335,6 +1465,7 @@ def main(argv: list[str] | None = None) -> int:
         "accepted": len(accepted),
         "draft_vqa_questions": sum(len(r.get("questions") or []) for r in accepted),
         "rejected": int(result["rejected"]),
+        "unfinished": int(result["unfinished"]),
         "words_total": sum(words),
         "words_median": sorted(words)[len(words) // 2] if words else 0,
         "soft_flags": dict(flag_counts),
@@ -1363,6 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\naccepted    : {len(accepted)}")
     print(f"rejected    : {result['rejected']}")
+    print(f"unfinished  : {result['unfinished']}")
     print(f"words       : total {sum(words)}, median {manifest['words_median']}")
     print(f"soft flags  : {dict(flag_counts) or '{}'}")
     print(f"ledger      : {result['ledger']}")
@@ -1372,7 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  round {rnd['model']}: sent {rnd['sent']} ok {rnd['ok']} "
             f"rejected {rnd['rejected']} failed {rnd['failed']} retries {rnd['retries']}"
         )
-    return 0
+    return 1 if result["unfinished"] else 0
 
 
 if __name__ == "__main__":

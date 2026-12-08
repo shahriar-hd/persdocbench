@@ -610,8 +610,8 @@ def main() -> int:
         f"asset roots declared ({sorted(roots)})",
     )
     rep.check(
-        assets.get("logos_used") is False,
-        "real brand logos are not used (see real_images.never)",
+        isinstance(assets.get("logos_used"), bool) and bool(assets.get("logos_licences_admitted")),
+        "logo use declares a local archive policy and a licence allowlist",
     )
     rep.check(
         float(assets.get("texture_max_dark_share", 1.0)) == float(ast.MAX_DARK_SHARE),

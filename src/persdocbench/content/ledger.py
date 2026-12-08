@@ -79,14 +79,16 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fsync = fsync
         self._state: dict[str, Record] = {}
+        self._needs_newline = False
         self._replay()
 
     # -- lifecycle ---------------------------------------------------------
     def _replay(self) -> None:
         if not self.path.is_file():
             return
-        with self.path.open("r", encoding="utf-8") as fh:
+        with self.path.open("rb") as fh:
             for line in fh:
+                self._needs_newline = not line.endswith(b"\n")
                 line = line.strip()
                 if not line:
                     continue
@@ -102,7 +104,7 @@ class Ledger:
                         usage=obj.get("usage"),
                         extra=obj.get("extra"),
                     )
-                except (json.JSONDecodeError, KeyError, ValueError):
+                except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError):
                     # A torn final line is expected after a hard kill.
                     continue
                 self._state[rec.request_id] = rec
@@ -123,6 +125,9 @@ class Ledger:
         if rec.extra:
             payload["extra"] = rec.extra
         with self.path.open("a", encoding="utf-8") as fh:
+            if self._needs_newline:
+                fh.write("\n")
+                self._needs_newline = False
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
             fh.flush()
             if self._fsync:
@@ -158,6 +163,19 @@ class Ledger:
     # -- transitions -------------------------------------------------------
     def mark_inflight(self, rid: str, *, attempts: int) -> None:
         self._append(Record(rid, Status.INFLIGHT, time.time(), attempts=attempts))
+
+    def retry_transient(self, rid: str) -> None:
+        record = self.get(rid)
+        if (
+            record
+            and record.status == Status.FAILED
+            and (record.error or "").startswith(
+                ("retryable:", "all_keys_quarantined", "budget_exhausted", "no active")
+            )
+        ):
+            self._append(
+                Record(rid, Status.PENDING, time.time(), attempts=record.attempts)
+            )
 
     def mark_ok(
         self,

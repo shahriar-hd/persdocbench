@@ -77,7 +77,7 @@ def test_a_table_arrives_as_a_table() -> None:
     ]
     html, counts = tpl.render_blocks(blocks)
     assert html.count("<table") == 1
-    assert html.count("<th>") == 3
+    assert html.count("<th data-cell=") == 3
     assert html.count("<tr>") == 3  # header row + two data rows
     assert "|" not in html
     assert counts["table"] == 1
@@ -88,8 +88,8 @@ def test_a_ragged_table_is_padded_not_dropped() -> None:
         {"type": "table", "role": "جدول", "header": ["a", "b", "c"], "rows": [["1"]]},
     ]
     html, _ = tpl.render_blocks(blocks)
-    assert html.count("<td>") == 3
-    assert html.count("<td></td>") == 2
+    assert html.count("<td data-cell=") == 3
+    assert html.count('"></td>') == 2
 
 
 def test_an_empty_table_and_an_empty_paragraph_are_counted_as_skipped() -> None:
@@ -557,7 +557,7 @@ def test_invoice_stamp_uses_shop_holder_labels() -> None:
     assert holder == 1
     html, _ = tpl.render_blocks(blocks, template=tpl.designs.INVOICE,
                                 design={"stamp_src": "stamp.png", "stamp_holder": holder})
-    assert 'امضای خریدار</li><li>مهر و امضای فروشگاه<img class="holder-stamp"' in html
+    assert 'امضای خریدار</li><li>مهر و امضای فروشگاه<img id="decor-stamp"' in html
 
 
 # --------------------------------------------------------------------------- #

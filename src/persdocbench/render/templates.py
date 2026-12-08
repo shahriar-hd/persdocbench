@@ -120,14 +120,14 @@ def _table_html(block: dict[str, Any]) -> str:
         cells = header + [""] * (width - len(header))
         out.append(
             "<thead><tr>"
-            + "".join(f"<th>{escape(c)}</th>" for c in cells)
+            + "".join(f'<th data-cell="0-{column}">{escape(cell)}</th>' for column, cell in enumerate(cells))
             + "</tr></thead>"
         )
     if rows:
         out.append("<tbody>")
-        for row in rows:
+        for row_index, row in enumerate(rows, start=int(bool(header))):
             cells = row + [""] * (width - len(row))
-            out.append("<tr>" + "".join(f"<td>{escape(c)}</td>" for c in cells) + "</tr>")
+            out.append("<tr>" + "".join(f'<td data-cell="{row_index}-{column}">{escape(cell)}</td>' for column, cell in enumerate(cells)) + "</tr>")
         out.append("</tbody>")
     out.append("</table>")
     return "".join(out)
@@ -300,7 +300,10 @@ def render_blocks(
             html = f'<p class="{cls}">{escape(text)}</p>' if text else ""
         if html:
             if block_ids:
-                html = _inject_id(html, f"b{index}")
+                if btype == "list" and html.startswith("<p") and (boundary := html.find("<ul")) != -1:
+                    html = _inject_id(html[:boundary], f"b{index}-lead") + _inject_id(html[boundary:], f"b{index}")
+                else:
+                    html = _inject_id(html, f"b{index}")
                 n_ids += 1
             parts.append((str(block.get("role") or ""), btype, html))
             counts[btype] = counts.get(btype, 0) + 1
@@ -344,8 +347,12 @@ table.data th { background: #ececec; font-weight: bold; }
 figure.figure { width: var(--figure-width); max-width: 100%; margin: 5pt auto;
                  text-align: center; break-inside: avoid; line-height: 1.25; }
 figure.figure img { display: block; width: 100%; }
-figure.figure-inline.figure-right, figure.figure-top_bottom.figure-right { margin-right: 0; }
-figure.figure-inline.figure-left, figure.figure-top_bottom.figure-left { margin-left: 0; }
+figure.figure-inline, figure.figure-top_bottom { width:auto; margin-left:0; margin-right:0; }
+figure.figure-inline img, figure.figure-top_bottom img {
+    display:inline-block; width:var(--figure-width); max-width:100%; vertical-align:top;
+}
+figure.figure-inline.figure-right, figure.figure-top_bottom.figure-right { text-align:right; }
+figure.figure-inline.figure-left, figure.figure-top_bottom.figure-left { text-align:left; }
 figure.figure-top_bottom { clear: both; margin-block: 8pt; }
 figure.figure-square, figure.figure-tight, figure.figure-through { margin: 3pt 7pt 5pt; }
 figure.figure-square.figure-right, figure.figure-tight.figure-right, figure.figure-through.figure-right { float: right; margin-right: 0; }

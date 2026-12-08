@@ -46,6 +46,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "data" / "interim" / "gen" / "service"
 PIDFILE = ROOT / "data" / "interim" / "gen" / "contentd.pid"
@@ -107,8 +109,6 @@ def _worker_cmd(args: argparse.Namespace, index: int, run_dir: Path) -> list[str
     cmd = [
         sys.executable if not args.python else args.python,
         str(ROOT / "scripts" / "generate_content.py"),
-        "--count",
-        str(args.units),
         "--workers",
         str(args.workers),
         "--worker-index",
@@ -124,10 +124,12 @@ def _worker_cmd(args: argparse.Namespace, index: int, run_dir: Path) -> list[str
         "--out",
         str(run_dir),
     ]
-    cmd += ["--format", args.format]
-    cmd += ["--profile", args.profile]
+    if args.from_plan:
+        cmd += ["--from-plan", str(args.from_plan.resolve())]
+    else:
+        cmd += ["--count", str(args.units), "--format", args.format, "--profile", args.profile]
     if args.rpm:
-        cmd += ["--rpm", str(args.rpm)]
+        cmd += ["--rpm", str(args.rpm / args.workers)]
     if args.resume:
         cmd.append("--resume")
     for d in args.domain or []:
@@ -165,15 +167,15 @@ def _spawn(cmd: list[str], log_path: Path) -> subprocess.Popen[bytes]:
 
 def supervise(args: argparse.Namespace) -> int:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = ROOT / "data" / "interim" / "gen" / f"service-{stamp}"
+    run_dir = args.run_dir.resolve() if args.run_dir else ROOT / "data" / "interim" / "gen" / f"service-{stamp}"
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     STOPFILE.unlink(missing_ok=True)
 
     svc = Service(
-        run_dir=str(run_dir.relative_to(ROOT)), units=args.units, workers=args.workers
+        run_dir=str(run_dir), units=args.units, workers=args.workers
     )
     svc.workers_state = [
-        Worker(index=i, log=str((run_dir / "logs" / f"w{i}.log").relative_to(ROOT)))
+        Worker(index=i, log=str(run_dir / "logs" / f"w{i}.log"))
         for i in range(args.workers)
     ]
     svc.write()
@@ -237,6 +239,8 @@ def supervise(args: argparse.Namespace) -> int:
                 w.restarts += 1
                 w.state = "running"
                 cmd = _worker_cmd(args, w.index, run_dir / f"w{w.index}")
+                if "--resume" not in cmd:
+                    cmd.append("--resume")
                 proc = _spawn(cmd, run_dir / "logs" / f"w{w.index}.log")
                 procs[w.index] = proc
                 w.pid = proc.pid
@@ -333,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
         help="provider output format forwarded to generate_content (D46: json)",
     )
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--from-plan", type=Path)
+    ap.add_argument("--run-dir", type=Path)
     ap.add_argument("--python", default=None)
     ap.add_argument("--domain", action="append")
     ap.add_argument("--subject-field", action="append")
@@ -342,6 +348,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", choices=("benchmark", "training"), default="benchmark")
     ap.add_argument("--tail", type=int, default=30)
     args = ap.parse_args(argv)
+    if args.action in {"start", "foreground"}:
+        if args.workers < 1 or args.concurrency < 1:
+            ap.error("--workers and --concurrency must be positive")
+        if args.rpm is None:
+            config = yaml.safe_load((ROOT / "configs/content/generation_v1.yaml").read_text(encoding="utf-8"))
+            args.rpm = float(config["provider"]["requests_per_minute_per_key"])
+        if args.rpm <= 0:
+            ap.error("--rpm must be positive")
+        if args.resume and (not args.run_dir or not args.run_dir.is_dir()):
+            ap.error("--resume requires the existing --run-dir")
+        if args.from_plan:
+            try:
+                state = json.loads((args.from_plan / "request-plan.json").read_text(encoding="utf-8"))
+                args.units = int(state["units"])
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                ap.error(f"cannot read request plan: {exc}")
 
     if args.action == "status":
         return _status()

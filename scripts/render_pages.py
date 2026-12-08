@@ -63,12 +63,19 @@ from PIL import Image, ImageOps  # noqa: E402
 from persdocbench.content.blocks import flatten_markdown, page_words  # noqa: E402
 from persdocbench.content.figures import PLACEMENTS, REFILL_DOMAINS, printed_caption  # noqa: E402
 from persdocbench.content.formulas import latex_fragment  # noqa: E402
-from persdocbench.content.questions import visible_fragments  # noqa: E402
+from persdocbench.content.questions import (  # noqa: E402
+    combine_questions,
+    make_question,
+    model_questions_for,
+    typed_questions,
+    visible_fragments,
+)
 from persdocbench.content.runs import run_records  # noqa: E402
 from persdocbench.render import assets as ast  # noqa: E402
 from persdocbench.render import augment as aug  # noqa: E402
-from persdocbench.render import designs, fit, stationery  # noqa: E402
+from persdocbench.render import designs, fit, logos, stationery  # noqa: E402
 from persdocbench.render import fonts as fnt  # noqa: E402
+from persdocbench.render import layout_annotations as labels  # noqa: E402
 from persdocbench.render import real_images as ri  # noqa: E402
 from persdocbench.render import recipe as rc  # noqa: E402
 from persdocbench.render import style as sty  # noqa: E402
@@ -264,7 +271,8 @@ def build_page(
             report["kinds"].append("real_source")
             report["credits"].append(img)
             report["placed_sha256"][img.path] = ri.sha256_file(path)
-            detail.update(kind="photo", match_score=placement.score, source_sha256=img.sha256)
+            detail.update(kind="photo", match_score=placement.score, source_sha256=img.sha256,
+                          visible_object_fa=img.visible_object_fa if img.subject_verified_by else "")
         elif graphic := placement.graphic:
             font_path = installed_family_file("Vazirmatn") or installed_family_file(family)
             if font_path is None:
@@ -370,12 +378,12 @@ def figure_source_label(report: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 # PDF -> PNG with a one-page fit ladder (D45)
 # --------------------------------------------------------------------------- #
-def _render_pdf(doc: str, base_url: Path) -> tuple[bytes, dict[str, tuple[float, ...]]]:
+def _render_pdf(doc: str, base_url: Path) -> tuple[bytes, Any]:
     result = weasyprint.HTML(string=doc, base_url=str(base_url)).render()
-    return result.write_pdf(), result.pages[0].anchors
+    return result.write_pdf(), result.pages[0]
 
 
-def occupancy(page: fitz.Page, margin_cm: float, columns: int, visuals: list[tuple[float, ...]]) -> float:
+def occupancy(page: fitz.Page, margin_cm: float, columns: int, visuals: list[tuple[float, ...]]) -> tuple[float, float]:
     """Measure vertical content use per text column in the PDF."""
     margin = margin_cm * 72 / 2.54
     width, height = page.rect.width, page.rect.height
@@ -396,7 +404,7 @@ def occupancy(page: fitz.Page, margin_cm: float, columns: int, visuals: list[tup
         for lo, hi in intervals:
             total += max(0.0, hi - max(lo, previous))
             previous = max(previous, hi)
-    return float(np.clip(total / (working_height * columns), 0, 1))
+    return float(np.clip(total / (working_height * columns), 0, 1)), min(height, max((box[3] for box in boxes), default=margin))
 
 
 def measured_page_pt(pdf: bytes) -> tuple[float, float]:
@@ -436,7 +444,7 @@ def fit_one_page(
     height_growth = float(opts.pop("height_growth", 1.0))
     minimum_fill = float(opts.pop("minimum_fill", 0.60))
     columns = int(opts.get("style", {}).get("columns") or 1)
-    flexible_height = str(opts.get("template")) in {designs.RECEIPT, designs.WEBSITE, designs.POSTER}
+    flexible_height = bool(opts.pop("compact_canvas", False))
     promotion = None
     if height_growth > 1:
         width, height = tpl.page_dimensions_pt(nominal)
@@ -475,7 +483,8 @@ def fit_one_page(
                 margin_cm=margin_cm, figure_scale=max(fit.MIN_FIGURE_SCALE, scale * style_scale),
                 leading=leading, placements=placements, **{**opts, "size": size},
             )
-            pdf, anchors = _render_pdf(doc, base_url)
+            pdf, layout_page = _render_pdf(doc, base_url)
+            anchors = layout_page.anchors
             visuals = [
                 tuple(value * 0.75 for value in anchors[item["block_id"]])
                 for item in [*report["details"], *report["formulas"]]
@@ -483,11 +492,11 @@ def fit_one_page(
             ]
             with fitz.open(stream=pdf, filetype="pdf") as handle:
                 pages = handle.page_count
-                fill = occupancy(handle[0], margin_cm, columns, visuals) if pages == 1 else 0.0
+                fill, bottom = occupancy(handle[0], margin_cm, columns, visuals) if pages == 1 else (0.0, 0.0)
         except Exception as exc:  # a layout engine failure is data, not a crash
             render_errors.append(f"{size}:{type(exc).__name__}: {str(exc)[:140]}")
             return b"", 0, 0.0, {}, {}
-        report.update(html=doc, anchors=anchors)
+        report.update(html=doc, anchors=anchors, layout_page=layout_page, content_bottom_pt=bottom)
         return pdf, pages, fill, rendered, report
 
     for attempts, (size, font_pt, margin_cm, figure_scale) in enumerate(plan, start=1):
@@ -503,12 +512,10 @@ def fit_one_page(
             initial_fill = fill
             refits = 0
             leading_used = 1.55
+            compacted = False
             if fill < minimum_fill:
                 choices = [(size, font_pt + 1.5, margin_cm, figure_scale * 1.09, 1.60),
                            (size, font_pt + 2.5, margin_cm, figure_scale * 1.17, 1.68)]
-                if flexible_height:
-                    width, height = tpl.page_dimensions_pt(size)
-                    choices.append((f"{width:g}x{height * 0.77:g}pt", font_pt + 1, margin_cm, figure_scale, 1.59))
                 for new_size, new_font, new_margin, new_scale, leading in choices:
                     refits += 1
                     candidate, page_total, score, new_counts, new_report = attempt(new_size, new_font, new_margin, new_scale, leading)
@@ -518,9 +525,30 @@ def fit_one_page(
                         leading_used = leading
                     if fill >= minimum_fill:
                         break
+            if flexible_height:
+                current_size, current_font, current_margin, current_scale = reached
+                width, height = tpl.page_dimensions_pt(current_size)
+                bottom = fig_report["content_bottom_pt"]
+                trailing = (height - bottom) / height
+                if fill < minimum_fill or trailing > 0.34:
+                    reserve = max(18.0, current_margin * 72 / 2.54) + 12
+                    ideal = max(width * 0.43, 126, bottom + reserve)
+                    for compact_height in (round(ideal, 2), round(ideal * 1.12, 2)):
+                        if compact_height >= height * 0.97:
+                            continue
+                        candidate_size = f"{width:g}x{compact_height:g}pt"
+                        refits += 1
+                        candidate, page_total, score, new_counts, new_report = attempt(candidate_size, current_font, current_margin, current_scale, leading_used)
+                        if page_total == 1 and score >= fill - 0.015:
+                            pdf, fill, counts, fig_report = candidate, score, new_counts, new_report
+                            reached = (candidate_size, current_font, current_margin, current_scale)
+                            compacted = True
+                            break
             geometry = fit.geometry_meta(nominal, len(plan), attempts, reached)
             geometry.update(occupied_fraction=round(fill, 4), initial_occupied_fraction=round(initial_fill, 4),
-                            fill_attempts=refits, needs_more_text=fill < minimum_fill, leading=leading_used)
+                            fill_attempts=refits, needs_more_text=fill < minimum_fill, leading=leading_used,
+                            canvas_compacted=compacted,
+                            trailing_empty_fraction=round(1 - fig_report["content_bottom_pt"] / tpl.page_dimensions_pt(reached[0])[1], 4))
             if render_errors:
                 # A page that only fits after a failed rung is still a page, but the
                 # failure is recorded: it is the only trace that the ladder stepped around
@@ -667,7 +695,15 @@ def signature_for(
     return f"assets/{unit_id}/{path.name}", width_pct, {**record, "width_pct": width_pct}
 
 
-def stationery_for(rec: dict, template: str, out_dir: Path, seed: int) -> dict[str, Any]:
+def wants_logo(rec: dict, template: str, seed: int) -> bool:
+    if template == "letter":
+        return rec.get("domain") == "administrative_letter"
+    return (template in {designs.INVOICE, designs.RECEIPT}
+            and _rng_for("invoice-logo", str(rec["unit_id"]), seed).random() < 0.50
+            and any(block.get("role") == "seller" and block.get("value") for block in rec.get("blocks") or []))
+
+
+def stationery_for(rec: dict, template: str, out_dir: Path, seed: int, archive_logo: logos.Logo | None) -> dict[str, Any]:
     if template not in {"letter", designs.INVOICE, designs.RECEIPT}:
         return {}
     uid = str(rec["unit_id"])
@@ -678,10 +714,15 @@ def stationery_for(rec: dict, template: str, out_dir: Path, seed: int) -> dict[s
     data: dict[str, Any] = {}
     if letter:
         data["layout"] = ("letter-start", "letter-centered", "letter-reverse", "letter-banded")[int(rng.integers(4))]
-    if letter or (rng.random() < 0.50 and any(b.get("role") == "seller" and b.get("value") for b in blocks)):
+    if wants_logo(rec, template, seed):
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "logo.png"
-        mark = stationery.write_logo(path, rng)
+        if archive_logo is not None:
+            path.write_bytes(archive_logo.path.read_bytes())
+            mark = archive_logo.asset_id
+            data["logo_credit"] = archive_logo.credit()
+        else:
+            mark = stationery.write_logo(path, rng)
         data.update(logo_src=path.relative_to(out_dir).as_posix(), logo_kind=mark, logo_sha256=ri.sha256_file(path))
     holder = designs.invoice_stamp_holder(blocks) if template == designs.INVOICE else None
     if holder is not None:
@@ -723,6 +764,8 @@ def write_condition(
     seed: int,
     clean_dir: Path | None = None,
     back: dict | None = None,
+    native_layout: dict | None = None,
+    clean_annotation: dict | None = None,
 ) -> dict:
     unit_id = page["unit_id"]
     dpi = page["geometry"]["render_dpi"]
@@ -754,7 +797,7 @@ def write_condition(
     record = aug.save_png(
         image, destination / f"{unit_id}_p0.png", dpi=result.effective_dpi
     )
-    return rc.build_recipe(
+    recipe = rc.build_recipe(
         unit_id=unit_id,
         domain=page["domain"],
         condition=condition,
@@ -766,26 +809,58 @@ def write_condition(
         image={**record, "colour": mode},
         validation=aug.validate_image(image),
     )
+    annotation = None
+    if native_layout is not None:
+        annotation = labels.export_layout(native_layout, page_id=f"{unit_id}_{condition}",
+                                         render_dpi=dpi, base_size=base.size, image=record,
+                                         effects=result.effects)
+    elif clean_annotation is not None and condition == "P1a" and base.size == image.size:
+        annotation = {**clean_annotation, "page_id": f"{unit_id}_{condition}", "image_sha256": record["sha256"]}
+    if annotation is not None:
+        path = out_dir / "annotations" / condition / f"{unit_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(annotation, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+        temporary.replace(path)
+        recipe["annotation_file"] = path.relative_to(out_dir).as_posix()
+        recipe["annotation_counts"] = {"blocks": len(annotation["blocks"]),
+                                       "lines": sum(len(block["lines"]) for block in annotation["blocks"])}
+    return recipe
 
 
-def rendered_labels(rec: dict, report: dict) -> tuple[list[dict], list[dict]]:
-    anchors = report.get("anchors") or {}
+def rendered_labels(rec: dict, report: dict, layout: dict) -> tuple[list[dict], list[dict]]:
     source = rec.get("blocks") or []
-    ids = dict.fromkeys(re.findall(r'\bid="(b\d+)"', report.get("html") or ""))
     evidence = {}
     blocks = []
-    for block_id in ids:
-        if block_id not in anchors:
+    for region in layout["blocks"]:
+        block_id = region["id"]
+        if not re.fullmatch(r"b\d+", block_id):
             continue
         block = source[int(block_id[1:])]
         text = visible_fragments(block)
         if caption := printed_caption(block, str(rec.get("domain") or "")) if block.get("type") == "figure" else "":
             text = [caption]
-        evidence[block_id] = {"block_id": block_id, "role": block.get("role") or block.get("type"), "fragments": text}
-        blocks.append({"block_id": block_id, "bbox_pt": [round(value * 0.75, 2) for value in anchors[block_id]], **block})
+        bounds = [round(value * 0.75, 2) for value in region["bbox"]]
+        evidence[block_id] = {"block_id": block_id, "role": block.get("role") or block.get("type"),
+                              "fragments": text, "bbox_pt": bounds}
+        blocks.append({"id": block_id, "block_id": block_id, "bbox_pt": bounds, **block})
+    uid = str(rec["unit_id"])
+    drafts = typed_questions(uid, rec.get("facts"), blocks, include_title=True)
+    figures = [item for item in report.get("details", []) if item["block_id"] in evidence]
+    figure_ids = [item["block_id"] for item in figures]
+    if figure_ids:
+        drafts.append(make_question("چند شکل یا تصویر در این صفحه آمده است؟", str(len(figures)), "number", figure_ids,
+                                    source="visible_layout", kind="figure_count", normalized=len(figures)))
+    photos = [item for item in figures if item["kind"] == "photo"]
+    if len(photos) == 1 and photos[0].get("visible_object_fa"):
+        picture = photos[0]
+        drafts.append(make_question("چه چیزی در عکس این صفحه دیده می‌شود؟", picture["visible_object_fa"], "entity",
+                                    [picture["block_id"]], source="verified_photo_label", kind="image_object"))
+    model_items = model_questions_for(rec, blocks)
     questions = [
-        {**question, "evidence": [evidence[block_id] for block_id in question["evidence_ids"]]}
-        for question in (rec.get("questions") or [])
+        {**question, "page_id": f"{uid}_P0",
+         "evidence": [evidence[block_id] for block_id in question["evidence_ids"]]}
+        for question in combine_questions(uid, drafts, model_items)
         if question.get("evidence_ids") and all(block_id in evidence for block_id in question["evidence_ids"])
     ]
     return blocks, questions
@@ -805,6 +880,8 @@ def render_unit(
     placements: tuple[Placement, ...] = (),
     clean_dir: Path | None = None,
     draft_labels: bool = False,
+    annotations: bool = True,
+    archive_logo: logos.Logo | None = None,
 ) -> dict:
     unit_id = str(rec["unit_id"])
     domain = str(rec.get("domain") or "unknown")
@@ -837,7 +914,7 @@ def render_unit(
     )
     if 1 <= int(rec.get("columns") or 0) <= 3:
         page_style = replace(page_style, columns=int(rec["columns"]))
-    design: dict[str, Any] = stationery_for(rec, template, out_dir, seed) if domain == "administrative_letter" or template in {designs.INVOICE, designs.RECEIPT} else {}
+    design: dict[str, Any] = stationery_for(rec, template, out_dir, seed, archive_logo) if domain == "administrative_letter" or template in {designs.INVOICE, designs.RECEIPT} else {}
     if template in designs.DESIGNED_TEMPLATES:
         design_rng = _rng_for("design", unit_id, seed)
         width, height = tpl.page_dimensions_pt(size)
@@ -910,6 +987,7 @@ def render_unit(
             "margin_scale": float(formats.get("margin_scale", 1.0)),
             "height_growth": float(formats.get("height_growth", 1.0)),
             "minimum_fill": cfg["proposed"]["proportions"].get("minimum_content_fill", 0.60),
+            "compact_canvas": template == designs.RECEIPT or domain not in cfg["proposed"]["proportions"].get("fixed_paper_domains", []),
             "signature_src": signature_src,
             "signature_width_pct": signature_pct,
         },
@@ -1007,6 +1085,8 @@ def render_unit(
             "initial_occupied_fraction": geometry.get("initial_occupied_fraction"),
             "fill_attempts": geometry.get("fill_attempts", 0),
             "needs_more_text": geometry.get("needs_more_text", False),
+            "canvas_compacted": geometry.get("canvas_compacted", False),
+            "trailing_empty_fraction": geometry.get("trailing_empty_fraction"),
         },
         typography={
             "family": family,
@@ -1054,10 +1134,12 @@ def render_unit(
             "signature": signature_record,
             "stamp": design.get("stamp"),
             "logo_sha256": design.get("logo_sha256"),
+            "logo_credit": design.get("logo_credit"),
             "render_counts": counts,
         },
         image={"colour": mode},
     )
+    layout = labels.read_layout(fig_report["layout_page"], rec.get("blocks") or [])
     recipes = [
         write_condition(
             base,
@@ -1067,10 +1149,11 @@ def render_unit(
             cfg=cfg,
             seed=seed,
             clean_dir=clean_dir,
+            native_layout=layout if annotations and not spilled else None,
         )
         for condition in conditions
     ]
-    visible_blocks, questions = rendered_labels(rec, fig_report)
+    visible_blocks, questions = rendered_labels(rec, fig_report, layout)
     out: dict[str, Any] = {
         "unit_id": unit_id,
         "domain": domain,
@@ -1096,6 +1179,8 @@ def render_unit(
         "initial_occupied_fraction": geometry.get("initial_occupied_fraction"),
         "fill_attempts": geometry.get("fill_attempts", 0),
         "needs_more_text": geometry.get("needs_more_text", False),
+        "canvas_compacted": geometry.get("canvas_compacted", False),
+        "trailing_empty_fraction": geometry.get("trailing_empty_fraction"),
         "spilled_pages": spilled,
         "render_errors": list(geometry.get("render_errors") or []),
         "figure_slots": int(fig_report["slots"]),
@@ -1128,17 +1213,26 @@ def render_unit(
             "blocks": visible_blocks, "questions": questions,
         }
     if overlays:
-        lines, paras, boxes, tables = boxes_from_pdf(pdf_path, dpi)
+        clean = next(recipe for recipe in recipes if recipe["condition"] == "P0")
+        if clean.get("annotation_file"):
+            annotation = json.loads((out_dir / clean["annotation_file"]).read_text(encoding="utf-8"))
+            boxes = [{"kind": block["type"], "bbox": block["bbox"]} for block in annotation["blocks"]]
+            lines = [{"kind": "line", "bbox": line["bbox"]} for block in annotation["blocks"] for line in block["lines"]]
+            paras = [box for box in boxes if box["kind"] == "paragraph"]
+            tables = annotation["tables"]
+        else:
+            lines, paras, boxes, tables = boxes_from_pdf(pdf_path, dpi)
         overlay_path = out_dir / "overlays" / f"{unit_id}_p0.png"
         overlay_path.parent.mkdir(parents=True, exist_ok=True)
         p0_dir = clean_dir or out_dir / "pages" / "P0"
-        write_overlay(p0_dir / f"{unit_id}_p0.png", boxes, overlay_path)
+        write_overlay(p0_dir / f"{unit_id}_p0.png", [*boxes, *lines], overlay_path)
+        out["overlay"] = overlay_path.relative_to(out_dir).as_posix()
         out["boxes"] = {
             "lines": len(lines),
             "paragraphs": len(paras),
             "figures_or_tables": len(boxes),
             "tables": len(tables),
-            "bbox_source": "render_time_pdf_boxes",
+            "bbox_source": "weasyprint_layout" if clean.get("annotation_file") else "render_time_pdf_boxes",
         }
     return out
 
@@ -1371,9 +1465,9 @@ def reverse_pages(rows: list[dict], splits: dict[str, str], seed: int) -> dict[s
     return backs
 
 
-def render_job(job: tuple[dict, tuple[Placement, ...]], **options: Any) -> dict:
-    record, placements = job
-    return render_unit(record, placements=placements, **options)
+def render_job(job: tuple[dict, tuple[Placement, ...], logos.Logo | None], **options: Any) -> dict:
+    record, placements, archive_logo = job
+    return render_unit(record, placements=placements, archive_logo=archive_logo, **options)
 
 
 def augment_job(job: tuple[dict, dict | None], *, conditions: list[str], paired: list[str],
@@ -1383,10 +1477,11 @@ def augment_job(job: tuple[dict, dict | None], *, conditions: list[str], paired:
     if paired and "P0" in recipes:
         clean = recipes["P0"]
         base = aug.load_image(clean_dir / clean["image"]["file"])
+        annotation = json.loads((out_dir / clean["annotation_file"]).read_text(encoding="utf-8")) if clean.get("annotation_file") else None
         for condition in paired:
             recipes[condition] = write_condition(
                 base, clean, out_dir=out_dir, condition=condition, cfg=cfg,
-                seed=seed, clean_dir=clean_dir, back=back,
+                seed=seed, clean_dir=clean_dir, back=back, clean_annotation=annotation,
             )
     return [recipes[condition] for condition in conditions if condition in recipes]
 
@@ -1398,6 +1493,48 @@ def map_jobs(executor: ProcessPoolExecutor | None, function: Any, jobs: Any) -> 
     iterator = iter(jobs)
     while batch := list(islice(iterator, 64)):
         yield from executor.map(function, batch)
+
+
+def write_draft_labels(out_dir: Path, rows: list[dict], records: dict[str, dict]) -> int:
+    nvidia_path = out_dir / "nvidia-vqa.jsonl"
+    exported = 0
+    with (
+        (out_dir / "draft-labels.jsonl").open("w", encoding="utf-8") as labels_file,
+        nvidia_path.open("w", encoding="utf-8") as nvidia_file,
+    ):
+        for row in rows:
+            if not (draft := row.pop("draft_labels", None)):
+                continue
+            draft["images"] = {
+                recipe["condition"]: f"pages/{recipe['condition']}/{recipe['image']['file']}"
+                for recipe in row["recipes"]
+                if recipe["validation"].get("ok")
+            }
+            if not draft["images"]:
+                continue
+            draft["annotations"] = {
+                recipe["condition"]: recipe["annotation_file"]
+                for recipe in row["recipes"]
+                if recipe.get("annotation_file")
+            }
+            labels_file.write(json.dumps(draft, ensure_ascii=False) + "\n")
+
+            source = records[row["unit_id"]]
+            questions = [q for q in draft["questions"] if q["generation_source"] == "llm"]
+            refresh = source.get("vqa_refresh")
+            origin = refresh or source
+            if origin.get("provider_output") and (refresh or questions):
+                nvidia_file.write(json.dumps({
+                    "unit_id": row["unit_id"],
+                    "model": origin["model"],
+                    "request_id": origin.get("request_id"),
+                    "questions": questions,
+                    "provider_output": origin["provider_output"],
+                }, ensure_ascii=False) + "\n")
+                exported += 1
+    if not exported:
+        nvidia_path.unlink()
+    return exported
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1419,7 +1556,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dpi", type=int, default=None, help="default: fixed.dpi_render")
     ap.add_argument("--overlays", action="store_true")
     ap.add_argument("--jobs", type=int, default=1, help="number of CPU render processes")
+    ap.add_argument("--logos", type=Path, help="local TheSVG snapshot directory")
     ap.add_argument("--draft-labels", action="store_true", help="export visible blocks, Markdown and draft VQA to JSONL")
+    ap.add_argument("--annotations", action=argparse.BooleanOptionalAction, default=True,
+                    help="export layout, line and table-cell annotations for each image")
     ap.add_argument("--figure-rate", type=float, help="target share of documents with a figure")
     ap.add_argument(
         "--real-images",
@@ -1608,6 +1748,10 @@ def main(argv: list[str] | None = None) -> int:
         matches=image_matches.get("matches") or {},
     )
     print(f"figure plan: {len(placements)}/{figure_target} documents")
+    assets_config = cfg["proposed"]["assets"]
+    logo_root = args.logos or ROOT / assets_config["roots"]["logos"]
+    eligible_logos = (str(rec["unit_id"]) for rec in units if wants_logo(rec, tpl.template_for(str(rec.get("domain", ""))), args.seed))
+    logo_plan = logos.assign_logos(logo_root, eligible_logos, seed=args.seed, licences=assets_config["logos_licences_admitted"]) if (args.logos or assets_config["logos_used"]) else {}
     profiles = cfg["proposed"]["profiles"]
     paired = [
         c
@@ -1627,8 +1771,9 @@ def main(argv: list[str] | None = None) -> int:
             render_job, out_dir=out_dir, cfg=cfg, conditions=initial_conditions,
             seed=args.seed, dpi=dpi, pools=pools, nastaliq_cap=nastaliq_cap,
             overlays=args.overlays, clean_dir=clean_dir, draft_labels=args.draft_labels,
+            annotations=args.annotations,
         )
-        jobs = ((rec, placements.get(str(rec["unit_id"]), ())) for rec in units)
+        jobs = ((rec, placements.get(str(rec["unit_id"]), ()), logo_plan.get(str(rec["unit_id"]))) for rec in units)
         for n, row in enumerate(map_jobs(executor, do_render, jobs), start=1):
             rows.append(row)
             if row.get("render_failed"):
@@ -1663,16 +1808,7 @@ def main(argv: list[str] | None = None) -> int:
         for row in needs_text:
             fields = {key: row[key] for key in ("unit_id", "domain", "occupied_fraction")}
             handle.write(json.dumps(fields, ensure_ascii=False) + "\n")
-    if args.draft_labels:
-        with (out_dir / "draft-labels.jsonl").open("w", encoding="utf-8") as handle:
-            for row in rows:
-                if draft := row.pop("draft_labels", None):
-                    draft["images"] = {
-                        recipe["condition"]: f"pages/{recipe['condition']}/{recipe['image']['file']}"
-                        for recipe in row["recipes"] if recipe["validation"].get("ok")
-                    }
-                    if draft["images"]:
-                        handle.write(json.dumps(draft, ensure_ascii=False) + "\n")
+    nvidia_exports = write_draft_labels(out_dir, rows, records) if args.draft_labels else 0
     recipe_lines = [json.dumps(recipe) for row in rows for recipe in row["recipes"]]
 
     (out_dir / "recipes.jsonl").write_text(
@@ -1719,11 +1855,16 @@ def main(argv: list[str] | None = None) -> int:
             "target": cfg["proposed"]["proportions"].get("minimum_content_fill", 0.60),
             "refit_documents": sum(bool(row.get("fill_attempts")) for row in rows),
             "underfilled_documents": len(underfilled),
+            "compacted_canvases": sum(bool(row.get("canvas_compacted")) for row in rows),
             "needs_more_text": len(needs_text),
             "queue": "needs-more-text.jsonl",
         },
         "draft_vqa_questions": sum(len(row.get("questions") or []) for row in rows),
         "draft_labels": "draft-labels.jsonl" if args.draft_labels else None,
+        "nvidia_vqa": "nvidia-vqa.jsonl" if nvidia_exports else None,
+        "nvidia_vqa_documents": nvidia_exports,
+        "annotation_files": sum(bool(recipe.get("annotation_file")) for row in rows for recipe in row["recipes"]),
+        "archive_logos": len(logo_plan),
         "severity_variation": severity_variation(recipe_lines),
         "figure_coverage": {
             "target_share": figure_rate,
@@ -1738,6 +1879,10 @@ def main(argv: list[str] | None = None) -> int:
         "figure_source_census": figure_source_census(recipe_lines),
         "page_geometry_and_style": style_census(rows, recipe_lines),
         "layout_families": family_census(rows, BENCHMARK_CONFIG),
+    }
+    manifest["page_geometry_and_style"]["asset_policy"]["logos"] = {
+        "used": bool(logo_plan), "assigned_units": len(logo_plan),
+        "collection": "glincker/thesvg", "licences": sorted({logo.licence for logo in logo_plan.values()}),
     }
     for key in ("render_failed", "fit_errors"):
         if manifest[key]:

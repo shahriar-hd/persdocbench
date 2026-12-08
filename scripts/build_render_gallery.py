@@ -208,6 +208,8 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
         "<p>Approve or reject the matrix in <code>configs/content/rendering_v1.yaml</code>. "
         "For each row: is P1a still readable, and is P1b still a page a camera could take?</p>",
     ]
+    if (render_dir / "nvidia-vqa.jsonl").is_file():
+        out.append("<p><a href='nvidia-vqa.jsonl'>NVIDIA VQA responses and accepted questions (JSONL)</a></p>")
     for condition, spec in summ["conditions"].items():
         out.append(
             f"<p><b>{escape(CONDITION_LABEL.get(condition, condition))}</b>: "
@@ -236,11 +238,15 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
         )
         if (fill := row.get("occupied_fraction")) is not None:
             detail = " · text expansion queued" if row.get("needs_more_text") else ""
+            if row.get("canvas_compacted"):
+                detail += " · canvas shortened"
             out.append(f"<div class='cap'>Content fill {fill:.0%} · {row.get('figure_files', 0)} figures{detail}</div>")
         if row.get("html"):
             out.append(
                 f"<p class='cap'><a href='{escape(row['html'])}'>HTML source</a></p>"
             )
+        if row.get("overlay"):
+            out.append(f"<p class='cap'><a href='{escape(row['overlay'])}'>Layout and line overlay</a></p>")
         out.append("<div class='imgs'>")
         for recipe in row["recipes"]:
             src = f"pages/{recipe['condition']}/{row['unit_id']}_p0.png"
@@ -256,6 +262,9 @@ def gallery_html(render_dir: Path, index: list[dict], summ: dict) -> str:
                 f"{recipe['geometry']['dpi']} dpi · {recipe['image']['colour']} · "
                 f"{recipe['image']['width']}×{recipe['image']['height']}</div>"
             )
+            if annotation := recipe.get("annotation_file"):
+                counts = recipe["annotation_counts"]
+                out.append(f"<p class='cap'><a href='{escape(annotation)}'>Annotation JSON</a> · {counts['blocks']} blocks · {counts['lines']} lines</p>")
             out.append("<details><summary>realised degradation</summary><ul>")
             for effect in recipe["augmentation"]["effects"]:
                 state = "applied" if effect.get("applied") else "not applied"
@@ -279,12 +288,19 @@ def vqa_preview(items: list[dict]) -> list[str]:
         return ["<p class='cap'>No VQA questions for this page.</p>"]
     out = [f"<details class='vqa'><summary>VQA preview ({len(items)})</summary>"]
     for item in items:
-        question, answer = (escape(str(item.get(key) or "")) for key in ("question", "answer"))
+        question = escape(str(item.get("question") or ""))
+        raw_answer = item.get("answer_raw", item.get("answer"))
+        answer = escape(str(raw_answer) if raw_answer is not None else "")
         review = escape(str(item.get("review_status") or "n/v"))
+        source = "Page-derived question"
+        if item.get("generation_source") == "llm":
+            model = escape(str(item.get("question_model") or "n/v"))
+            source = f"Model question · <code>{model}</code>"
+        answer_type = escape(str(item.get("answer_type") or "n/v"))
         out.append(
             f"<article class='qa' lang='fa' dir='rtl'><p><strong>{question}</strong></p>"
             f"<p><span>پاسخ</span> <bdi>{answer}</bdi></p>"
-            f"<p class='cap' lang='en' dir='ltr'>Review status <code>{review}</code></p>"
+            f"<p class='cap' lang='en' dir='ltr'>{source} · {answer_type} · <code>{review}</code></p>"
         )
         if item.get("evidence"):
             out.append("<details class='qa-evidence'><summary>شواهد در صفحه</summary><dl>")

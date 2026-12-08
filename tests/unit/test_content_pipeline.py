@@ -188,6 +188,40 @@ def test_ledger_resumes_and_skips_completed(tmp_path) -> None:
     assert led2.outstanding(["abc", "def"]) == ["def"]
 
 
+def test_ledger_reopens_only_transient_failures_after_a_torn_line(tmp_path) -> None:
+    path = tmp_path / "ledger.jsonl"
+    ledger = Ledger(path, fsync=False)
+    ledger.mark_failed("network", attempts=3, error="retryable: timed out")
+    ledger.mark_failed("model", attempts=1, error="fatal: model unavailable")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"request_id":"interrupted"')
+    resumed = Ledger(path, fsync=False)
+    resumed.retry_transient("network")
+    resumed.retry_transient("model")
+    replayed = Ledger(path, fsync=False)
+    assert not replayed.is_terminal("network")
+    assert replayed.is_terminal("model")
+    assert replayed.get("interrupted") is None
+
+
+def test_writer_reconciles_finalized_output_after_a_torn_utf8_shard(tmp_path) -> None:
+    from scripts.generate_content import Writer
+
+    ledger = Ledger(tmp_path / "ledger.jsonl", fsync=False)
+    ledger.mark_inflight("saved", attempts=1)
+    Writer(tmp_path, 20).accept(
+        {"unit_id": "first", "request_id": "saved", "text_sha256": "test"}
+    )
+    shard = tmp_path / "shards" / "shard-0000.jsonl"
+    with shard.open("ab") as handle:
+        handle.write(b'{"text":"\xd8')
+    writer = Writer(tmp_path, 20)
+    writer.recover(ledger)
+    assert ledger.is_terminal("saved")
+    assert writer.completed_units == {"first"}
+    assert len(shard.read_bytes().splitlines()) == 1
+
+
 def test_ledger_survives_torn_line(tmp_path) -> None:
     path = tmp_path / "ledger.jsonl"
     led = Ledger(path)

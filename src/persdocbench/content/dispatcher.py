@@ -303,6 +303,8 @@ class Dispatcher:
                     report.reasons.extend(problems)
             self.stats.tokens += int((resp.usage or {}).get("total_tokens", 0))
             if report.verdict == "reject":
+                if self.on_reject is not None:
+                    self.on_reject(req, Response(clean, resp.usage, payload), report)
                 self.stats.rejected += 1
                 self.ledger.mark_rejected(
                     rid,
@@ -310,9 +312,9 @@ class Dispatcher:
                     reason=",".join(report.reasons),
                     extra={"gate": report.as_dict(), "meta": req.meta, "key": key.id},
                 )
-                if self.on_reject is not None:
-                    self.on_reject(req, Response(clean, resp.usage, payload), report)
                 return
+            if self.on_ok is not None:
+                self.on_ok(req, Response(clean, resp.usage, payload), report)
             self.stats.ok += 1
             self._model_served.add(req.model)
             self.stats.gate_reports[rid] = report
@@ -323,8 +325,6 @@ class Dispatcher:
                 usage=resp.usage,
                 extra={"gate": report.as_dict(), "meta": req.meta, "key": key.id},
             )
-            if self.on_ok is not None:
-                self.on_ok(req, Response(clean, resp.usage, payload), report)
             return
 
     def _key_is_revoked(self, key: Key, model: str) -> bool:

@@ -290,14 +290,14 @@ def check_persian_pixel(root: Path, count: int, seed: int) -> dict[str, Any]:
     return {
         "root": str(root),
         "source_revision": "n/v",
-        "shards": [str(shard.relative_to(root)) for shard in shards],
+        "shards": [shard.relative_to(root).as_posix() for shard in shards],
         "eligible_page_rows": len(candidates),
         "sample_size": count,
         "sample_seed": seed,
         "sample": [
             {
                 "sample_id": row.sample_id,
-                "shard": str(row.shard.relative_to(root)),
+                "shard": row.shard.relative_to(root).as_posix(),
                 "row": row.row,
                 "image_sha256": image_digests[row.sample_id],
                 "reference_sha256": row.reference_sha256,
