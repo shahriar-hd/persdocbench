@@ -22,6 +22,8 @@ RENDER_DIR: str | None = None  # For example, r"C:\Bench\pilot\data\render".
 PERSIAN_PIXEL_DIR: str | None = None  # The directory containing page-00006.parquet.
 OUTPUT_DIR: str | None = None
 SAMPLE_SIZE = 250
+RESUME = False  # True: pass --continue so an interrupted live/smoke run resumes
+# from predictions.sqlite3 in the same OUTPUT_DIR/MODE folder.
 BENCHMARK_ARGS: list[
     str
 ] = []  # For example, ["--model", "qwen3.5-2b", "--device", "cpu"].
@@ -291,6 +293,13 @@ def main() -> int:
     print(f"Preflight report: {path}", flush=True)
     if MODE in {"smoke", "live"}:
         limit = ["--limit", "2", "--bootstrap-resamples", "0"] if MODE == "smoke" else []
+        resume = (
+            ["--continue"]
+            if RESUME
+            and "--continue" not in BENCHMARK_ARGS
+            and "--resume" not in BENCHMARK_ARGS
+            else []
+        )
         stream(
             [
                 *python,
@@ -301,6 +310,7 @@ def main() -> int:
                 "--out",
                 str(output / MODE),
                 *limit,
+                *resume,
                 *BENCHMARK_ARGS,
             ],
             project,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.metadata
 import json
 import platform
+import signal
 import sqlite3
 import sys
 import time
@@ -131,21 +133,107 @@ def score_task(
     return output, detections
 
 
-def open_runs(path: Path, fingerprint: str) -> sqlite3.Connection:
-    db = sqlite3.connect(path)
-    with db:
-        db.execute("CREATE TABLE IF NOT EXISTS meta (fingerprint TEXT PRIMARY KEY)")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS predictions "
-            "(model TEXT, task TEXT, result TEXT NOT NULL, PRIMARY KEY (model, task))"
-        )
-        old = db.execute("SELECT fingerprint FROM meta").fetchone()
-        if old is None:
-            db.execute("INSERT INTO meta VALUES (?)", (fingerprint,))
-        elif old != (fingerprint,):
-            db.close()
-            raise ValueError("This output directory belongs to a different run")
+VOLATILE_METADATA = {"runner_sha256", "device", "offline", "seed"}
+
+
+def open_runs(
+    path: Path,
+    fingerprint: str,
+    metadata: dict[str, Any] | None = None,
+    continue_run: bool = False,
+) -> sqlite3.Connection:
+    db = sqlite3.connect(path, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL").fetchone()
+    db.execute("PRAGMA busy_timeout=30000")
+    mismatch: ValueError | None = None
+    try:
+        with db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS meta "
+                "(fingerprint TEXT PRIMARY KEY, metadata TEXT)"
+            )
+            columns = [row[1] for row in db.execute("PRAGMA table_info(meta)")]
+            if "metadata" not in columns:
+                db.execute("ALTER TABLE meta ADD COLUMN metadata TEXT")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS predictions "
+                "(model TEXT, task TEXT, result TEXT NOT NULL, "
+                "PRIMARY KEY (model, task))"
+            )
+            old = db.execute("SELECT fingerprint, metadata FROM meta").fetchone()
+            encoded = json.dumps(metadata, sort_keys=True) if metadata else None
+            if old is None:
+                db.execute("INSERT INTO meta VALUES (?, ?)", (fingerprint, encoded))
+            elif old[0] != fingerprint:
+                previous = json.loads(old[1]) if old[1] else {}
+                changed = sorted(
+                    key
+                    for key in set(previous) | set(metadata or {})
+                    if previous.get(key) != (metadata or {}).get(key)
+                )
+                if (
+                    not continue_run
+                    or not changed
+                    or not set(changed) <= VOLATILE_METADATA
+                ):
+                    if continue_run and not old[1] and metadata:
+                        print(
+                            "Resuming a pre-upgrade run: the stored "
+                            "fingerprint predates recorded metadata and is "
+                            "adopted as the new baseline.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        db.execute(
+                            "UPDATE meta SET fingerprint = ?, metadata = ?",
+                            (fingerprint, encoded),
+                        )
+                    else:
+                        detail = f" (changed: {', '.join(changed)})" if changed else ""
+                        mismatch = ValueError(
+                            "This output directory belongs to a different run"
+                            f"{detail}. Use a new --out directory, or rerun "
+                            "with --continue to resume when only the runner "
+                            "code, device, seed, or offline setting changed."
+                        )
+                else:
+                    print(
+                        "Resuming with changed setting(s): "
+                        + ", ".join(changed)
+                        + "; stored predictions are reused.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    db.execute(
+                        "UPDATE meta SET fingerprint = ?, metadata = ?",
+                        (fingerprint, encoded),
+                    )
+    except Exception:
+        db.close()
+        raise
+    if mismatch is not None:
+        db.close()
+        raise mismatch
     return db
+
+
+def fill_missing(
+    tasks: list[Task], records: dict[str, dict[str, Any]], device: str
+) -> dict[str, dict[str, Any]]:
+    completed = dict(records)
+    for task in tasks:
+        completed.setdefault(
+            task.key,
+            {
+                "status": "error",
+                "error": "interrupted: case not run (session stopped)",
+                "device": device,
+                "seconds": 0.0,
+                "events": [],
+            },
+        )
+    return completed
 
 
 def call_task(model: RecoveringModel, task: Task) -> dict[str, Any]:
@@ -182,6 +270,18 @@ def execute(
             "SELECT task, result FROM predictions WHERE model = ?", (model.name,)
         )
     }
+    task_keys = {task.key for task in tasks}
+    stored = {key: value for key, value in current.items() if key in task_keys}
+    reusable = sum(1 for value in stored.values() if not retry or value["status"] == "ok")
+    if stored:
+        print(
+            f"{model.name}: resuming with {reusable}/{len(tasks)} stored "
+            f"results, {len(tasks) - reusable} cases left "
+            f"({len(stored) - reusable} stored errors will be "
+            f"{'retried' if retry else 'kept'}).",
+            file=sys.stderr,
+            flush=True,
+        )
     reported_error = False
     try:
         for index, task in enumerate(tasks, 1):
@@ -547,6 +647,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vqa-approvals", type=Path)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--retry-errors", action="store_true")
+    parser.add_argument(
+        "--continue",
+        "--resume",
+        dest="continue_run",
+        action="store_true",
+        help=(
+            "resume from predictions.sqlite3 in --out after interruption or "
+            "power loss: reuse stored results, retry stored errors, and "
+            "tolerate runner/device/seed/offline changes"
+        ),
+    )
     args = parser.parse_args(argv)
     if (
         (args.limit is not None and args.limit < 1)
@@ -554,8 +665,21 @@ def main(argv: list[str] | None = None) -> int:
         or args.timeout < 1
     ):
         parser.error("Limit, maximum new tokens, and timeout must be positive")
+    if args.continue_run:
+        args.retry_errors = True
+    with contextlib.suppress(ValueError, OSError, AttributeError):
+        signal.signal(
+            signal.SIGTERM,
+            lambda *_args: (_ for _ in ()).throw(KeyboardInterrupt),
+        )
     try:
         return run(args)
+    except KeyboardInterrupt:
+        parser.exit(
+            130,
+            "Interrupted. Stored predictions are kept; rerun with "
+            "--continue to resume from the same --out directory.\n",
+        )
     except (OSError, ValueError, KeyError, sqlite3.Error, yaml.YAMLError) as exc:
         parser.exit(2, f"Benchmark setup failed: {exc}\n")
 
@@ -629,7 +753,9 @@ def run(args: argparse.Namespace) -> int:
             continue
     args.out.mkdir(parents=True, exist_ok=True)
     fingerprint = digest(json.dumps(metadata, sort_keys=True).encode("utf-8"))
-    db = open_runs(args.out / "predictions.sqlite3", fingerprint)
+    db = open_runs(
+        args.out / "predictions.sqlite3", fingerprint, metadata, args.continue_run
+    )
     report: dict[str, Any] = {
         "evidence_tier": "T4",
         "run": metadata,
@@ -646,18 +772,41 @@ def run(args: argparse.Namespace) -> int:
     }
     compared: dict[str, dict[str, Bucket]] = {}
     try:
+        interrupted_name: str | None = None
         for name in selected:
             spec = profile["models"][name]
             print(f"Running {name} ({spec['revision']})", file=sys.stderr, flush=True)
             tasks = tasks_for(pages, spec["tasks"])
             model = RecoveringModel(name, spec.copy(), args)
-            records = execute(db, model, tasks, args.retry_errors)
-            result, buckets = report_model(tasks, records, args.seed, resamples)
+            interrupted = False
+            try:
+                records = execute(db, model, tasks, args.retry_errors)
+                result, buckets = report_model(tasks, records, args.seed, resamples)
+            except KeyboardInterrupt:
+                interrupted = True
+                interrupted_name = name
+                stored = {
+                    key: json.loads(result)
+                    for key, result in db.execute(
+                        "SELECT task, result FROM predictions WHERE model = ?",
+                        (name,),
+                    )
+                }
+                records = fill_missing(tasks, stored, model.device)
+                result, buckets = report_model(tasks, records, args.seed, resamples)
+                print(
+                    f"Interrupted during {name}; wrote a partial report from "
+                    f"{sum(value['status'] == 'ok' for value in records.values())} "
+                    "stored results. Rerun with --continue to resume.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             compared[name] = buckets
             report["models"][name] = {
                 **result,
                 "checkpoint": spec["checkpoint"],
                 "revision": spec["revision"],
+                **({"interrupted": True} if interrupted else {}),
                 "runtime_events": [
                     event
                     for value in records.values()
@@ -673,8 +822,12 @@ def run(args: argparse.Namespace) -> int:
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n",
             )
             write_report(args.out / "benchmark.md", markdown_summary(report))
+            if interrupted:
+                break
     finally:
         db.close()
+    if interrupted_name is not None:
+        return 130
     failed = any(
         key.endswith(("/error", "/score_error")) and count
         for item in report["models"].values()

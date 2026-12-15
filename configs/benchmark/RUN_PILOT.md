@@ -38,6 +38,35 @@ Set `MODE = "smoke"` or `MODE = "live"` and use
 `BENCHMARK_ARGS = ["--model", "qwen3.5-2b"]` to select a model. Model runtimes
 must have Windows-compatible dependencies.
 
+### If the session is interrupted (resume with `--continue`)
+
+Predictions are stored per case in `predictions.sqlite3` (SQLite WAL,
+`synchronous=FULL`), so a broken session, closed Spyder/terminal, or a
+workstation restart loses at most the case that was running. Pressing
+Ctrl-C (or SIGTERM) also writes a partial `metrics.json`/`benchmark.md`
+with the interrupted model flagged `"interrupted": true`; unrun cases are
+counted as errors labelled `interrupted: case not run`.
+
+To continue from where the run stopped, keep `MODE`, `OUTPUT_DIR`, and
+`BENCHMARK_ARGS` unchanged, set `RESUME = True` at the top of the script
+(or add `"--continue"` to `BENCHMARK_ARGS`), and run it again. Stored
+successful predictions are reused without being recomputed, stored errors
+(including CUDA OOM failures) are retried, and only the remaining cases
+run. `--resume` is an alias. Without `--continue`, rerunning with the same
+arguments still reuses stored successes but keeps stored errors.
+
+`--continue` also tolerates a changed runner code version, `--device`,
+`--seed`, or `--offline` flag (it prints which settings changed).
+Changing the inputs, model list, backend commands, limit, or generation
+settings still requires a new `OUTPUT_DIR`; the runner refuses with
+`This output directory belongs to a different run` naming the changed
+settings.
+
+For a long run, prefer running from a terminal that survives Spyder
+restarts, e.g. `python run_benchmark_conda.py` from Anaconda Prompt, or
+nohup/screen/tmux on Linux. The shell launcher accepts the same flag:
+`bash scripts/run_benchmark_pilot.sh --live --continue --out <same dir> -- ...`.
+
 ## Linux with Bash
 
 Copy the entire `persdocbench-pilot-*` folder to the workstation. It contains
@@ -105,10 +134,14 @@ bash scripts/run_benchmark_pilot.sh --live --out artifacts/ocr-pilot \
 ```
 
 Use the same arguments and output path to resume. Existing successful
-predictions are reused from `predictions.sqlite3`. Add `--retry-errors` after
-the separator to retry failed requests. Use a new output path after changing
-the inputs, checkpoint list, backend configuration, or inference settings.
-The live command returns a nonzero status if any requested case failed.
+predictions are reused from `predictions.sqlite3`. Add `--continue` (alias
+`--resume`) to retry stored errors as well and to tolerate runner-code,
+device, seed, or offline changes after an interruption; see "If the
+session is interrupted" above. Add `--retry-errors` alone to retry failed
+requests without the other `--continue` behaviour. Use a new output path
+after changing the inputs, checkpoint list, backend configuration, or
+inference settings (other than device/seed/offline). The live command
+returns a nonzero status if any requested case failed (130 if interrupted).
 
 - `preflight.json` records the frozen dataset checks and model plan.
 - `live/predictions.sqlite3` stores individual outputs, device and timing.

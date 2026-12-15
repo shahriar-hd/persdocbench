@@ -188,3 +188,183 @@ print(json.dumps({"text": "سلام"}))
         assert connection.execute("SELECT count(*) FROM predictions").fetchone() == (1,)
     finally:
         connection.close()
+
+
+def _stored_page() -> benchmark.Page:
+    image = Image.new("RGB", (8, 12), "white")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    data = buffer.getvalue()
+    return benchmark.Page(
+        id="page-one",
+        document="page-one",
+        dataset="persian_pixel",
+        condition="page",
+        image=data,
+        image_sha256=benchmark.digest(data),
+        text="سلام",
+        size=(8, 12),
+    )
+
+
+class _CountingModel:
+    name = "qwen3.5-2b"
+    device = "cpu"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.events: list[dict[str, str]] = []
+
+    def call(self, task: str, image: object, query: str = "") -> dict[str, str]:
+        self.calls += 1
+        return {"text": "سلام"}
+
+    def close(self) -> None:
+        pass
+
+
+def test_execute_skips_stored_ok_and_retries_only_with_flag(tmp_path: Path) -> None:
+    page = _stored_page()
+    tasks = [benchmark.Task(page, "ocr")]
+    db = benchmark.open_runs(tmp_path / "predictions.sqlite3", "fp1", {"seed": 17})
+    try:
+        model = _CountingModel()
+        records = benchmark.execute(db, model, tasks, retry=False)
+        assert records[tasks[0].key]["status"] == "ok"
+        assert model.calls == 1
+        model = _CountingModel()
+        benchmark.execute(db, model, tasks, retry=False)
+        assert model.calls == 0
+        with db:
+            db.execute(
+                "UPDATE predictions SET result = ?",
+                (
+                    json.dumps(
+                        {
+                            "status": "error",
+                            "error": "CUDAOutOfMemoryError: out of memory",
+                            "device": "cuda",
+                            "seconds": 0.1,
+                            "events": [],
+                        }
+                    ),
+                ),
+            )
+        model = _CountingModel()
+        records = benchmark.execute(db, model, tasks, retry=False)
+        assert model.calls == 0
+        assert records[tasks[0].key]["status"] == "error"
+        model = _CountingModel()
+        records = benchmark.execute(db, model, tasks, retry=True)
+        assert model.calls == 1
+        assert records[tasks[0].key]["status"] == "ok"
+    finally:
+        db.close()
+
+
+def test_open_runs_migrates_legacy_db_and_continue_tolerates_device_change(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "predictions.sqlite3"
+    legacy = sqlite3.connect(path)
+    legacy.execute("CREATE TABLE meta (fingerprint TEXT PRIMARY KEY)")
+    legacy.execute("INSERT INTO meta VALUES ('old')")
+    legacy.execute(
+        "CREATE TABLE predictions "
+        "(model TEXT, task TEXT, result TEXT NOT NULL, PRIMARY KEY (model, task))"
+    )
+    with legacy:
+        legacy.execute("INSERT INTO predictions VALUES ('m', 't', '{}')")
+    legacy.close()
+    metadata = {"seed": 17, "device": "cuda", "models": ["m"]}
+    with pytest.raises(ValueError, match="different run"):
+        benchmark.open_runs(path, "new", metadata, continue_run=False).close()
+    db = benchmark.open_runs(path, "new", metadata, continue_run=True)
+    try:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        rows = db.execute("SELECT fingerprint, metadata FROM meta").fetchall()
+        assert rows == [("new", json.dumps(metadata, sort_keys=True))]
+        assert db.execute("SELECT count(*) FROM predictions").fetchone() == (1,)
+    finally:
+        db.close()
+    changed = {**metadata, "device": "cpu", "runner_sha256": "x"}
+    with pytest.raises(ValueError, match="different run"):
+        benchmark.open_runs(path, "other", changed, continue_run=False).close()
+    db = benchmark.open_runs(path, "other", changed, continue_run=True)
+    db.close()
+    db = benchmark.open_runs(path, "other", changed, continue_run=True)
+    db.close()
+    blocking = {**changed, "models": ["other"]}
+    with pytest.raises(ValueError, match="different run"):
+        benchmark.open_runs(path, "third", blocking, continue_run=True).close()
+
+
+def test_fill_missing_marks_unrun_cases_for_partial_report() -> None:
+    page = _stored_page()
+    tasks = [benchmark.Task(page, "ocr")]
+    filled = benchmark.fill_missing(tasks, {}, "cpu")
+    assert filled[tasks[0].key]["status"] == "error"
+    assert "interrupted" in filled[tasks[0].key]["error"]
+
+
+def test_continue_flag_retries_stored_errors_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = tmp_path / "pixel"
+    source.mkdir()
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 12), "white").save(buffer, format="PNG")
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "sample_type": "page",
+                    "sample_id": "page-one",
+                    "text": "سلام",
+                    "image": {"bytes": buffer.getvalue()},
+                }
+            ]
+        ),
+        source / "page-00000.parquet",
+    )
+    assert (
+        pilot.main(["--check", "--persian-pixel", str(source), "--sample-size", "1"]) == 0
+    )
+    plan = tmp_path / "preflight.json"
+    plan.write_text(capsys.readouterr().out, encoding="utf-8")
+    adapter = tmp_path / "adapter.py"
+    adapter.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    commands = tmp_path / "commands.json"
+    commands.write_text(
+        json.dumps({"qwen3.5-2b": [sys.executable, str(adapter)]}), encoding="utf-8"
+    )
+    output = tmp_path / "result"
+    args = [
+        "--inputs",
+        str(plan),
+        "--out",
+        str(output),
+        "--model",
+        "qwen3.5-2b",
+        "--commands",
+        str(commands),
+        "--device",
+        "cpu",
+        "--offline",
+    ]
+    assert benchmark.main(args) == 1
+    adapter.write_text(
+        "import json\nprint(json.dumps({'text': 'سلام'}))\n", encoding="utf-8"
+    )
+    assert benchmark.main(args) == 1
+    assert benchmark.main([*args, "--continue"]) == 0
+    report = json.loads((output / "metrics.json").read_text(encoding="utf-8"))
+    outcome = report["models"]["qwen3.5-2b"]["cohorts"]["persian_pixel/page"]
+    assert outcome["counts"]["ocr/ok"] == 1
+    record = json.loads(
+        sqlite3.connect(output / "predictions.sqlite3")
+        .execute("SELECT result FROM predictions")
+        .fetchone()[0]
+    )
+    assert record["status"] == "ok"
