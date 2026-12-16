@@ -76,6 +76,16 @@ dev = [
   "mypy>=1.10",
   "pre-commit>=3.7",
 ]
+# Benchmark inference. The launcher installs this extra so the registered
+# PyTorch/Transformers checkpoints run without a separate manual install.
+# Paddle, ParisaOCR, Surya, LiteParse and ketab-ocr stay opt-in per model.
+benchmark = [
+  "torch>=2.4",
+  "transformers>=4.44",
+  "huggingface_hub>=0.24",
+  "sentencepiece>=0.2",
+  "protobuf>=5.27",
+]
 
 [project.urls]
 Homepage = "https://github.com/shahriar-hd/persdocbench"

@@ -215,7 +215,15 @@ def prepare_environment(conda: str, project: Path, env: dict[str, str]) -> list[
             f"'conda install -n {ENV_NAME} python={PYTHON_VERSION} pip'."
         )
     stream(
-        [*python, "-m", "pip", "install", "--disable-pip-version-check", "-e", ".[dev]"],
+        [
+            *python,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "-e",
+            ".[dev,benchmark]",
+        ],
         project,
         env,
     )
@@ -261,11 +269,60 @@ def save_plan(output: Path, plan: str) -> Path:
     return path
 
 
-def output_hint() -> Path:
-    script_dir = Path(__file__).resolve().parent
+# Model ID prefix -> import module and the pip extra that provides it.
+MODEL_REQUIREMENTS: tuple[tuple[str, str, str], ...] = (
+    ("bina-koochik", "transformers", "benchmark"),
+    ("qwen3.5-", "transformers", "benchmark"),
+    ("nuqta", "transformers", "benchmark"),
+    ("xiaomi-ocr-0", "transformers", "benchmark"),
+    ("glm-ocr", "transformers", "benchmark"),
+    ("parisaocr", "parisaocr", "parisaocr"),
+    ("surya-2", "surya", "surya-ocr"),
+    ("paddleocr-vl", "paddleocr", "paddleocr[doc-parser]"),
+    ("ocria-nano-", "liteparse", "liteparse"),
+    ("ketab-ocr", "ketab_ocr", "ketab-ocr"),
+)
+
+
+def parse_models(arguments: list[str]) -> list[str]:
+    models: list[str] = []
+    for index, token in enumerate(arguments):
+        if token == "--model" and index + 1 < len(arguments):
+            models.append(arguments[index + 1])
+        elif token.startswith("--model="):
+            models.append(token.split("=", 1)[1])
+    if "--phase" in arguments or any(t.startswith("--phase=") for t in arguments):
+        return []
+    return models or ["bina-koochik", "parisaocr", "surya-2", "paddleocr-vl", "qwen3.5-2b"]
+
+
+def missing_models(python: list[str], project: Path, env: dict[str, str]) -> list[str]:
+    """Report registered models whose runtime cannot import, before inference."""
+    probe = (
+        "import importlib.util, json, sys; "
+        "print(json.dumps({m: importlib.util.find_spec(m) is not None "
+        "for m in sys.argv[1:]}))"
+    )
+    modules = sorted({module for _, module, _ in MODEL_REQUIREMENTS})
+    available = json.loads(capture([*python, "-c", probe, *modules], project, env))
+    problems = []
+    for model in parse_models(BENCHMARK_ARGS):
+        for prefix, module, extra in MODEL_REQUIREMENTS:
+            if model == prefix or (prefix.endswith("-") and model.startswith(prefix)):
+                if not available.get(module):
+                    problems.append(f"  {model}: {module} missing (pip install '{extra}')")
+                break
+    return problems
+
+
+def output_dir(project: Path) -> Path:
     if OUTPUT_DIR is not None:
         return Path(OUTPUT_DIR).expanduser().resolve()
-    return script_dir / "artifacts" / "benchmark-pilot"
+    return project / "artifacts" / "benchmark-pilot"
+
+
+def find_project() -> Path:
+    return project_source(Path(__file__).resolve().parent)
 
 
 def main() -> int:
@@ -282,11 +339,7 @@ def main() -> int:
         return 0
 
     datasets = dataset_options(script_dir, project)
-    output = (
-        Path(OUTPUT_DIR).expanduser().resolve()
-        if OUTPUT_DIR is not None
-        else script_dir / "artifacts" / "benchmark-pilot"
-    )
+    output = output_dir(project)
     command = [
         *python,
         "-m",
@@ -299,6 +352,18 @@ def main() -> int:
     path = save_plan(output, capture(command, project, env))
     print(f"Preflight report: {path}", flush=True)
     if MODE in {"smoke", "live"}:
+        problems = missing_models(python, project, env)
+        if problems:
+            print(
+                "These selected models cannot import their runtime; install the "
+                "listed packages, then rerun:\n" + "\n".join(problems),
+                file=sys.stderr,
+                flush=True,
+            )
+            if MODE == "live":
+                raise ValueError(
+                    "Refusing a live run with missing model runtimes (see above)."
+                )
         limit = ["--limit", "2", "--bootstrap-resamples", "0"] if MODE == "smoke" else []
         resume = (
             ["--continue"]
@@ -334,7 +399,8 @@ if __name__ == "__main__":
             print(
                 "The benchmark finished, but some cases failed (see the "
                 "per-model breakdown above). This is a result, not a crash: "
-                f"inspect {output_hint() / MODE / 'metrics.json'} and rerun "
+                f"inspect {output_dir(find_project()) / MODE / 'metrics.json'} "
+                "and rerun "
                 "with RESUME = True to retry only the failed cases.",
                 file=sys.stderr,
             )

@@ -354,6 +354,9 @@ def execute(
             flush=True,
         )
     reported_error = False
+    streak_error: str | None = None
+    streak = 0
+    aborted = False
     try:
         for index, task in enumerate(tasks, 1):
             key = task.key
@@ -366,13 +369,42 @@ def execute(
                     (model.name, key, json.dumps(value, ensure_ascii=False)),
                 )
             current[key] = value
-            if value["status"] == "error" and not reported_error:
-                print(
-                    f"{model.name} {task.kind} failed: {value['error']}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                reported_error = True
+            if value["status"] == "error":
+                if value["error"] == streak_error:
+                    streak += 1
+                else:
+                    streak_error, streak = value["error"], 1
+                if not reported_error:
+                    print(
+                        f"{model.name} {task.kind} failed: {value['error']}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    reported_error = True
+                if streak >= 3:
+                    message = (
+                        f"aborted after 3 identical failures: {value['error']}"
+                    )
+                    print(
+                        f"{model.name}: {message}\n"
+                        "The backend is not installed or cannot run on this "
+                        "machine. Remaining cases for this model were marked "
+                        "aborted, not attempted.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    for skipped in tasks[index:]:
+                        current[skipped.key] = {
+                            "status": "error",
+                            "error": message,
+                            "device": model.device,
+                            "seconds": 0.0,
+                            "events": [],
+                        }
+                    aborted = True
+                    break
+            else:
+                streak_error, streak = None, 0
             if index % 50 == 0 or index == len(tasks):
                 print(
                     f"{model.name} {index}/{len(tasks)} cases",
@@ -381,6 +413,13 @@ def execute(
                 )
     finally:
         model.close()
+    if aborted:
+        print(
+            f"{model.name}: stopped early; rerun with --continue after "
+            "installing the backend to finish this model.",
+            file=sys.stderr,
+            flush=True,
+        )
     return current
 
 

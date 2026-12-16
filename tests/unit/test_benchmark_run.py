@@ -336,6 +336,41 @@ def test_verify_preflight_inputs_rejects_stale_and_accepts_matching() -> None:
     assert benchmark.verify_preflight_inputs(fresh, [page]) == resolved
 
 
+def test_execute_stops_after_three_identical_errors(tmp_path: Path) -> None:
+    pages = []
+    for index in range(6):
+        page = _stored_page()
+        page.id = f"page-{index}"
+        page.document = f"page-{index}"
+        pages.append(page)
+    tasks = [benchmark.Task(page, "ocr") for page in pages]
+    db = benchmark.open_runs(tmp_path / "predictions.sqlite3", "fp", {"seed": 17})
+
+    class Broken:
+        name = "qwen3.5-2b"
+        device = "cpu"
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.events: list[dict[str, str]] = []
+
+        def call(self, task: str, image: object, query: str = "") -> dict[str, str]:
+            self.calls += 1
+            raise ModuleNotFoundError("No module named 'torch'")
+
+        def close(self) -> None:
+            pass
+
+    try:
+        model = Broken()
+        records = benchmark.execute(db, model, tasks, retry=False)
+        assert model.calls == 3
+        assert all(record["status"] == "error" for record in records.values())
+        assert sum("aborted" in record["error"] for record in records.values()) == 3
+    finally:
+        db.close()
+
+
 def test_fill_missing_marks_unrun_cases_for_partial_report() -> None:
     page = _stored_page()
     tasks = [benchmark.Task(page, "ocr")]
