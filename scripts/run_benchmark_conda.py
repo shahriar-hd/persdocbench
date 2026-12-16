@@ -261,6 +261,13 @@ def save_plan(output: Path, plan: str) -> Path:
     return path
 
 
+def output_hint() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    if OUTPUT_DIR is not None:
+        return Path(OUTPUT_DIR).expanduser().resolve()
+    return script_dir / "artifacts" / "benchmark-pilot"
+
+
 def main() -> int:
     if MODE not in {"tests", "preflight", "smoke", "live"}:
         raise ValueError("MODE must be tests, preflight, smoke, or live.")
@@ -323,7 +330,19 @@ if __name__ == "__main__":
     try:
         status = main()
     except subprocess.CalledProcessError as exc:
-        print(f"Benchmark command exited with status {exc.returncode}.", file=sys.stderr)
+        if exc.returncode == 1:
+            print(
+                "The benchmark finished, but some cases failed (see the "
+                "per-model breakdown above). This is a result, not a crash: "
+                f"inspect {output_hint() / MODE / 'metrics.json'} and rerun "
+                "with RESUME = True to retry only the failed cases.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Benchmark command exited with status {exc.returncode}.",
+                file=sys.stderr,
+            )
         status = exc.returncode
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         print(f"Benchmark setup failed: {exc}", file=sys.stderr)

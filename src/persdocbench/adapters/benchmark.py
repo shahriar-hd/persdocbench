@@ -45,6 +45,10 @@ REGION_LABELS = {
     "inline_formula": "formula",
     "number": "page_number",
     "seal": "stamp",
+    "code": "code",
+    "grid_fallback": "table",
+    "rule": "separator",
+    "list": "list",
 }
 
 
@@ -391,6 +395,120 @@ def markup_to_text(markup: str) -> str:
     return html.unescape(re.sub(r"<[a-z/][^>]*>", " ", markup, flags=re.I))
 
 
+def field(value: Any, name: str, default: Any = None) -> Any:
+    """Read a key from a dict or an attribute from an object."""
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def box_from_pdf(box: Any, scale_x: float, scale_y: float) -> list[int]:
+    """LiteParse reports viewport boxes as x/y/width/height; score in page pixels."""
+    x = float(field(box, "x", 0.0))
+    y = float(field(box, "y", 0.0))
+    width = float(field(box, "width", 0.0))
+    height = float(field(box, "height", 0.0))
+    return [
+        round(x * scale_x),
+        round(y * scale_y),
+        round((x + width) * scale_x),
+        round((y + height) * scale_y),
+    ]
+
+
+def scale_factors(page: Any, image: Image.Image) -> tuple[float, float]:
+    width = float(field(page, "width", 0.0) or 0.0)
+    height = float(field(page, "height", 0.0) or 0.0)
+    if width <= 0 or height <= 0:
+        return 1.0, 1.0
+    return image.width / width, image.height / height
+
+
+class OCRia:
+    """OCRia-nano-1.5 through LiteParse (CPU ONNX pipeline)."""
+
+    def __init__(self, spec: dict[str, Any], device: str, settings: Any):
+        if device != "cpu":
+            raise Unavailable(
+                "OCRia-nano-1.5 is a CPU ONNX pipeline; LiteParse does not use CUDA"
+            )
+        liteparse = importlib.import_module("liteparse")
+        if hasattr(liteparse, "models"):
+            try:
+                liteparse.models.pull("ocria-nano")
+            except Exception as exc:  # models may already be present, offline
+                print(
+                    f"OCRia model pull skipped: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        kwargs: dict[str, Any] = {
+            "ocr_enabled": True,
+            "ocr_backend": "ocria-nano",
+            "quiet": True,
+            "num_workers": 1,
+        }
+        try:
+            self.parser = liteparse.LiteParse(extract_blocks=True, **kwargs)
+        except TypeError:
+            self.parser = liteparse.LiteParse(**kwargs)
+
+    def call(self, task: str, image: Image.Image | None, query: str) -> dict[str, Any]:
+        if image is None:
+            raise ValueError("An image is required")
+        if task not in {"ocr", "parse"}:
+            raise Unavailable(f"OCRia-nano-1.5 does not expose the {task} task")
+        with tempfile.TemporaryDirectory(prefix="persdocbench-ocria-") as work:
+            source = Path(work) / "page.png"
+            image.save(source)
+            result = self.parser.parse(str(source))
+        page = result.pages[0] if getattr(result, "pages", None) else result
+        text = field(page, "text", None)
+        if text is None:
+            text = getattr(result, "text", "")
+        if task == "ocr":
+            return {"text": str(text)}
+        scale_x, scale_y = scale_factors(page, image)
+        blocks = field(page, "blocks", None) or []
+        regions = [
+            {
+                "type": model_label(field(block, "kind", "text")),
+                "bbox": box_from_pdf(field(block, "bbox", {}), scale_x, scale_y),
+            }
+            for block in blocks
+            if field(block, "bbox", None) is not None
+        ]
+        return {
+            "markdown": getattr(result, "text", "") or str(text),
+            "regions": regions,
+        }
+
+
+class Ketab:
+    """Ketab OCR (iw4p/ketab-ocr): Persian printed-text line reader on ONNX CPU."""
+
+    def __init__(self, spec: dict[str, Any], device: str, settings: Any):
+        if device != "cpu":
+            raise Unavailable("Ketab OCR is an ONNX CPU reader")
+        path = fetch_model(
+            spec,
+            settings.offline,
+            patterns=["models/*.onnx", "book/lines.onnx", "config.json"],
+        )
+        version = str(spec.get("version", "v10"))
+        model_path = path / "models" / f"{version}.onnx"
+        if not model_path.is_file():
+            raise Unavailable(f"Ketab OCR {version} weights are missing at {model_path}")
+        lines = path / "book" / "lines.onnx"
+        reader = importlib.import_module("ketab_ocr").KetabOCR
+        self.model = reader(str(model_path), lines=str(lines) if lines.is_file() else None)
+
+    def call(self, task: str, image: Image.Image | None, query: str) -> dict[str, Any]:
+        if task != "ocr" or image is None:
+            raise Unavailable("Ketab OCR reads printed Persian text lines only")
+        return {"text": str(self.model.read(image))}
+
+
 class Command:
     def __init__(
         self,
@@ -459,6 +577,10 @@ def load_backend(name: str, spec: dict[str, Any], device: str, settings: Any) ->
         return Surya(spec, device, settings)
     if name == "paddleocr-vl":
         return Paddle(spec, device, settings)
+    if name == "ocria-nano-1.5":
+        return OCRia(spec, device, settings)
+    if name == "ketab-ocr":
+        return Ketab(spec, device, settings)
     if name.startswith("qwen3.5-") or name in {"nuqta", "xiaomi-ocr-0", "glm-ocr"}:
         return TransformersModel(name, spec, device, settings)
     raise Unavailable(f"Configure the publisher's runtime for {name} using --commands")

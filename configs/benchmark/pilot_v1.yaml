@@ -159,6 +159,20 @@ models:
     persian: n/v
     tasks: [ocr, layout, reading_order, table, markdown]
     note: LlamaIndex's CPU pipeline documents an RTL recognizer for Arabic and Hebrew. Custom weights license.
+  ocria-nano-1.5:
+    checkpoint: llamaindex/OCRia-nano
+    revision: 10a92129ae8185c0b46404e72b6130b127465824
+    phase: second
+    persian: n/v
+    tasks: [ocr, layout, reading_order, table, markdown]
+    note: The llamaindex/OCRia-nano repo ships OCRia-nano-1.5 (config.json version 1.5.1). 32M-parameter CPU ONNX pipeline run through LiteParse (liteparse, pip install liteparse; "lit models pull ocria-nano"). Layout and tables come from LayoutNet blocks; detections carry no confidence, so layout AP is not scored. Custom weights license.
+  ketab-ocr:
+    checkpoint: iw4p/ketab-ocr
+    revision: 0aad2d7444c142b433e19ddf7c2f62520db8bd1b
+    phase: second
+    persian: documented
+    tasks: [ocr]
+    note: Persian printed-book line reader on ONNX CPU (pip install ketab-ocr, v10 default reader). Card reports CER on Arshasb/IDPL-PFOD/OpenITI (T3). Page images are split into lines by the bundled finder; no layout output.
   baseer:
     checkpoint: null
     revision: null

@@ -56,11 +56,18 @@ run. `--resume` is an alias. Without `--continue`, rerunning with the same
 arguments still reuses stored successes but keeps stored errors.
 
 `--continue` also tolerates a changed runner code version, `--device`,
-`--seed`, or `--offline` flag (it prints which settings changed).
-Changing the inputs, model list, backend commands, limit, or generation
-settings still requires a new `OUTPUT_DIR`; the runner refuses with
-`This output directory belongs to a different run` naming the changed
-settings.
+`--seed`, `--offline` flag, or model registry/profile (for example after
+adding a checkpoint to `pilot_v1.yaml`); it prints which settings changed.
+It identifies the dataset by a digest of the resolved pages, not by the
+preflight file, so regenerating the preflight with the same data does not
+break a resume. Changing the staged data or adding a VQA review set
+changes that digest: the run then refuses (as it does for changed backend
+commands, limit, or generation settings) with
+`This output directory belongs to a different run` or
+`The staged datasets differ from the preflight`, naming the changed
+settings. A resume of a pre-digest run adopts its stored preflight hash
+unchanged; it cannot re-verify the data, so only do that when the datasets
+are the same.
 
 For a long run, prefer running from a terminal that survives Spyder
 restarts, e.g. `python run_benchmark_conda.py` from Anaconda Prompt, or
@@ -102,6 +109,8 @@ with the results. `uv run --no-sync` uses the resulting environment.
 | `surya-2` | Install a `surya-ocr` release exposing `SuryaInferenceManager` and `RecognitionPredictor`. The runner sets the pinned local recognition checkpoint and uses the documented full-page mode. Generated regions supply reading order. |
 | `paddleocr-vl` | Install a compatible PaddlePaddle CPU or GPU wheel and `paddleocr[doc-parser]`. The adapter selects pipeline version `v1` with the pinned recognition checkpoint. Record the pipeline and auxiliary layout checkpoint used. |
 | `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`, `nuqta`, `xiaomi-ocr-0`, `glm-ocr` | Install PyTorch, Transformers with the relevant model architecture, and Hugging Face Hub. Use Transformers 5.23 or later to start. GLM's built-in path tests direct text recognition. |
+| `ocria-nano-1.5` | `uv pip install liteparse`, then `lit models pull ocria-nano` once (about 60 MB of ONNX models). Pure CPU; the runner passes `--device cpu` for it. Layout and tables come from LayoutNet blocks, which carry no confidence, so layout AP is not scored. |
+| `ketab-ocr` | `uv pip install ketab-ocr` (ONNX Runtime, no PyTorch or Paddle). Pure CPU. Reads printed Persian text lines; the runner splits each page with the bundled line finder. OCR only. |
 | Other registered checkpoints | Supply a publisher-runtime adapter with `--commands`. Baseer stays held until the original checkpoint is available. |
 
 For example, after installing the workstation's PyTorch build:

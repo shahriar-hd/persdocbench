@@ -294,9 +294,46 @@ def test_open_runs_migrates_legacy_db_and_continue_tolerates_device_change(
     db.close()
     db = benchmark.open_runs(path, "other", changed, continue_run=True)
     db.close()
-    blocking = {**changed, "models": ["other"]}
+    registry = {**changed, "models": ["other"], "profile_sha256": "p2"}
+    benchmark.open_runs(path, "third", registry, continue_run=True).close()
+    blocking = {**registry, "inputs_sha256": "dataset-a"}
     with pytest.raises(ValueError, match="different run"):
-        benchmark.open_runs(path, "third", blocking, continue_run=True).close()
+        benchmark.open_runs(path, "fourth", blocking, continue_run=True).close()
+    blocking = {**registry, "max_new_tokens": 8}
+    with pytest.raises(ValueError, match="different run"):
+        benchmark.open_runs(path, "fifth", blocking, continue_run=True).close()
+
+
+def test_legacy_input_digest_is_adopted_only_with_continue(tmp_path: Path) -> None:
+    path = tmp_path / "predictions.sqlite3"
+    old = {"input_sha256": "legacy", "models": ["m"]}
+    benchmark.open_runs(path, "fp1", old).close()
+    new = {"inputs_sha256": "resolved", "models": ["m"]}
+    with pytest.raises(ValueError, match="different run"):
+        benchmark.open_runs(path, "fp2", new, continue_run=False).close()
+    benchmark.open_runs(path, "fp2", new, continue_run=True).close()
+    benchmark.open_runs(path, "fp3", new, continue_run=True).close()
+
+
+def test_inputs_digest_ignores_page_order_and_tracks_content() -> None:
+    first, second = _stored_page(), _stored_page()
+    second.id = "page-two"
+    assert benchmark.inputs_digest([first, second]) == benchmark.inputs_digest(
+        [second, first]
+    )
+    changed = benchmark.Page(**{**first.__dict__, "text": "سلامت"})
+    assert benchmark.inputs_digest([first]) != benchmark.inputs_digest([changed])
+
+
+def test_verify_preflight_inputs_rejects_stale_and_accepts_matching() -> None:
+    page = _stored_page()
+    stale: dict[str, object] = {"inputs_sha256": "something-else"}
+    with pytest.raises(ValueError, match="staged datasets differ"):
+        benchmark.verify_preflight_inputs(stale, [page])
+    fresh: dict[str, object] = {}
+    resolved = benchmark.verify_preflight_inputs(fresh, [page])
+    assert fresh["inputs_sha256"] == resolved
+    assert benchmark.verify_preflight_inputs(fresh, [page]) == resolved
 
 
 def test_fill_missing_marks_unrun_cases_for_partial_report() -> None:

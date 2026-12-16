@@ -22,7 +22,13 @@ import yaml  # type: ignore[import-untyped]
 
 from persdocbench.adapters.benchmark import CALENDAR_REQUEST, RecoveringModel, Unavailable
 
-from .benchmark_data import Page, digest, persian_pixel_pages, render_pages
+from .benchmark_data import (
+    Page,
+    digest,
+    persian_pixel_pages,
+    question_digest,
+    render_pages,
+)
 from .layout_metrics import Detections, reading_order, regions, spatial_nms
 from .pilot_data import file_sha256, read_object
 from .table_metrics import (
@@ -133,7 +139,17 @@ def score_task(
     return output, detections
 
 
-VOLATILE_METADATA = {"runner_sha256", "device", "offline", "seed"}
+# These settings change how a run is executed or reported, not which cases and
+# references are scored, so --continue may adopt them without re-running rows.
+VOLATILE_METADATA = {
+    "runner_sha256",
+    "device",
+    "offline",
+    "seed",
+    "models",
+    "profile_sha256",
+}
+LEGACY_DATASET_KEYS = {"input_sha256", "inputs_sha256"}
 
 
 def open_runs(
@@ -172,32 +188,49 @@ def open_runs(
                     for key in set(previous) | set(metadata or {})
                     if previous.get(key) != (metadata or {}).get(key)
                 )
+                legacy = set(changed) & LEGACY_DATASET_KEYS
+                adopted = False
                 if (
-                    not continue_run
-                    or not changed
-                    or not set(changed) <= VOLATILE_METADATA
+                    continue_run
+                    and metadata
+                    and "input_sha256" in previous
+                    and "inputs_sha256" not in previous
+                    and legacy
                 ):
-                    if continue_run and not old[1] and metadata:
-                        print(
-                            "Resuming a pre-upgrade run: the stored "
-                            "fingerprint predates recorded metadata and is "
-                            "adopted as the new baseline.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        db.execute(
-                            "UPDATE meta SET fingerprint = ?, metadata = ?",
-                            (fingerprint, encoded),
-                        )
-                    else:
-                        detail = f" (changed: {', '.join(changed)})" if changed else ""
-                        mismatch = ValueError(
-                            "This output directory belongs to a different run"
-                            f"{detail}. Use a new --out directory, or rerun "
-                            "with --continue to resume when only the runner "
-                            "code, device, seed, or offline setting changed."
-                        )
-                else:
+                    changed = [key for key in changed if key not in LEGACY_DATASET_KEYS]
+                    adopted = True
+                    print(
+                        "Upgrading a pre-inputs-digest run: the stored "
+                        "preflight hash is adopted as the dataset baseline. "
+                        "It cannot be re-verified, so confirm the inputs are "
+                        "the same as the interrupted run.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                pre_upgrade = continue_run and not old[1] and bool(metadata)
+                if pre_upgrade:
+                    adopted = True
+                    print(
+                        "Resuming a pre-upgrade run: the stored fingerprint "
+                        "predates recorded metadata and is adopted as the new "
+                        "baseline.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                resumable = (
+                    continue_run
+                    and (adopted or not changed or set(changed) <= VOLATILE_METADATA)
+                )
+                if not resumable:
+                    detail = f" (changed: {', '.join(changed)})" if changed else ""
+                    mismatch = ValueError(
+                        "This output directory belongs to a different run"
+                        f"{detail}. Use a new --out directory, or rerun "
+                        "with --continue to resume when only the runner "
+                        "code, device, seed, offline settings, or the model "
+                        "registry changed."
+                    )
+                elif changed and not adopted:
                     print(
                         "Resuming with changed setting(s): "
                         + ", ".join(changed)
@@ -205,6 +238,7 @@ def open_runs(
                         file=sys.stderr,
                         flush=True,
                     )
+                if resumable:
                     db.execute(
                         "UPDATE meta SET fingerprint = ?, metadata = ?",
                         (fingerprint, encoded),
@@ -234,6 +268,43 @@ def fill_missing(
             },
         )
     return completed
+
+
+def inputs_digest(pages: list[Page]) -> str:
+    """Hash the resolved dataset, so registry-only changes stay resumable."""
+    rows = [
+        [
+            page.dataset,
+            page.id,
+            page.condition,
+            page.image_sha256,
+            digest(page.text.encode("utf-8")),
+            digest(json.dumps(page.annotation, sort_keys=True).encode("utf-8")),
+            page.markdown,
+            [
+                [question.get("question_id"), question_digest(question)]
+                for question in page.questions
+            ],
+            list(page.strata),
+        ]
+        for page in pages
+    ]
+    # Page order follows the limit/selection, which is recorded separately.
+    return digest(json.dumps(sorted(rows), sort_keys=True).encode("utf-8"))
+
+
+def verify_preflight_inputs(inputs: dict[str, Any], pages: list[Page]) -> str:
+    """Bind the run to the resolved pages, and reject a stale preflight."""
+    resolved = inputs_digest(pages)
+    stored = inputs.get("inputs_sha256")
+    if stored is not None and stored != resolved:
+        raise ValueError(
+            "The staged datasets differ from the preflight (inputs_sha256). "
+            "Rerun the preflight with these dataset directories, or pass a "
+            "preflight that matches them."
+        )
+    inputs["inputs_sha256"] = resolved
+    return resolved
 
 
 def call_task(model: RecoveringModel, task: Task) -> dict[str, Any]:
@@ -721,8 +792,9 @@ def run(args: argparse.Namespace) -> int:
         pages.extend(persian_pixel_pages(pixel, args.limit))
     if not pages:
         raise ValueError("Preflight must contain staged render or Persian Pixel inputs")
+    resolved = verify_preflight_inputs(inputs, pages)
     metadata = {
-        "input_sha256": file_sha256(args.inputs),
+        "inputs_sha256": resolved,
         "profile_sha256": file_sha256(args.config),
         "models": selected,
         "device": args.device,
@@ -746,6 +818,8 @@ def run(args: argparse.Namespace) -> int:
         "paddlepaddle-gpu",
         "parisaocr",
         "surya-ocr",
+        "liteparse",
+        "ketab-ocr",
     ):
         try:
             versions[package] = importlib.metadata.version(package)
@@ -834,6 +908,21 @@ def run(args: argparse.Namespace) -> int:
         for cohort in item["cohorts"].values()
         for key, count in cohort["counts"].items()
     )
+    if failed:
+        print(
+            "Some cases did not score. Per-model breakdown:",
+            file=sys.stderr,
+            flush=True,
+        )
+        for line in failure_summary(report):
+            print(line, file=sys.stderr, flush=True)
+        print(
+            f"Full report: {args.out / 'metrics.json'}\n"
+            "Rerun with --retry-errors (or --continue) to retry the failed "
+            "cases; successful predictions are reused.",
+            file=sys.stderr,
+            flush=True,
+        )
     return int(failed)
 
 
@@ -841,6 +930,32 @@ def write_report(path: Path, text: str) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def failure_summary(report: dict[str, Any]) -> list[str]:
+    """Group failing cases per model so a nonzero exit explains itself."""
+    lines: list[str] = []
+    for name, item in report.get("models", {}).items():
+        run_errors: Counter[str] = Counter()
+        score_errors: Counter[str] = Counter()
+        reasons: Counter[str] = Counter()
+        for summary in item["cohorts"].values():
+            for key, count in summary["counts"].items():
+                if key.endswith("/error"):
+                    run_errors[key[: -len("/error")]] += count
+                elif key.endswith("/score_error"):
+                    score_errors[key[: -len("/score_error")]] += count
+            reasons.update(summary.get("errors", {}))
+        if not run_errors and not score_errors:
+            continue
+        lines.append(f"{name}:")
+        for kind, count in sorted(run_errors.items()):
+            lines.append(f"  {kind}: {count} request error(s)")
+        for kind, count in sorted(score_errors.items()):
+            lines.append(f"  {kind}: {count} scoring error(s)")
+        for reason, count in reasons.most_common(5):
+            lines.append(f"    {count}x {reason}")
+    return lines
 
 
 if __name__ == "__main__":
