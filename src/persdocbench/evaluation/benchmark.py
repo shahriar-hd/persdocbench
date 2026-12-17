@@ -217,9 +217,8 @@ def open_runs(
                         file=sys.stderr,
                         flush=True,
                     )
-                resumable = (
-                    continue_run
-                    and (adopted or not changed or set(changed) <= VOLATILE_METADATA)
+                resumable = continue_run and (
+                    adopted or not changed or set(changed) <= VOLATILE_METADATA
                 )
                 if not resumable:
                     detail = f" (changed: {', '.join(changed)})" if changed else ""
@@ -307,6 +306,21 @@ def verify_preflight_inputs(inputs: dict[str, Any], pages: list[Page]) -> str:
     return resolved
 
 
+FATAL_ERRORS = (
+    "ModuleNotFoundError",
+    "ImportError",
+    "OSError: [Errno 2]",
+    "No such file or directory",
+    "CUDA out of memory",
+    "HfHubHTTPError",
+)
+
+
+def fatal_error(message: str) -> bool:
+    """A missing runtime or weight means every remaining case will also fail."""
+    return any(marker in message for marker in FATAL_ERRORS)
+
+
 def call_task(model: RecoveringModel, task: Task) -> dict[str, Any]:
     start = time.monotonic()
     event_index = len(model.events)
@@ -353,14 +367,17 @@ def execute(
             file=sys.stderr,
             flush=True,
         )
-    reported_error = False
-    streak_error: str | None = None
-    streak = 0
-    aborted = False
+    reported: set[str] = set()
+    streaks: dict[str, tuple[str, int]] = {}
+    skipped: set[str] = set()
+    aborted_any = False
+    fatal = False
     try:
         for index, task in enumerate(tasks, 1):
             key = task.key
             if key in current and (not retry or current[key]["status"] == "ok"):
+                continue
+            if key in skipped:
                 continue
             value = call_task(model, task)
             with db:
@@ -370,41 +387,49 @@ def execute(
                 )
             current[key] = value
             if value["status"] == "error":
-                if value["error"] == streak_error:
-                    streak += 1
-                else:
-                    streak_error, streak = value["error"], 1
-                if not reported_error:
+                error = value["error"]
+                previous, count = streaks.get(task.kind, (None, 0))
+                count = count + 1 if error == previous else 1
+                streaks[task.kind] = (error, count)
+                if task.kind not in reported:
                     print(
-                        f"{model.name} {task.kind} failed: {value['error']}",
+                        f"{model.name} {task.kind} failed: {error}",
                         file=sys.stderr,
                         flush=True,
                     )
-                    reported_error = True
-                if streak >= 3:
-                    message = (
-                        f"aborted after 3 identical failures: {value['error']}"
-                    )
+                    reported.add(task.kind)
+                if count >= 3:
+                    message = f"aborted after 3 identical failures: {error}"
                     print(
-                        f"{model.name}: {message}\n"
-                        "The backend is not installed or cannot run on this "
-                        "machine. Remaining cases for this model were marked "
-                        "aborted, not attempted.",
+                        f"{model.name} {task.kind}: {message}",
                         file=sys.stderr,
                         flush=True,
                     )
-                    for skipped in tasks[index:]:
-                        current[skipped.key] = {
+                    fatal = fatal_error(error)
+                    kinds = {item.kind for item in tasks} if fatal else {task.kind}
+                    for remaining in tasks[index:]:
+                        if remaining.kind not in kinds:
+                            continue
+                        current[remaining.key] = {
                             "status": "error",
                             "error": message,
                             "device": model.device,
                             "seconds": 0.0,
                             "events": [],
                         }
-                    aborted = True
-                    break
+                        skipped.add(remaining.key)
+                    aborted_any = True
+                    if fatal:
+                        print(
+                            "The backend is not installed or cannot run on this "
+                            "machine; remaining cases for the model were not "
+                            "attempted.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
             else:
-                streak_error, streak = None, 0
+                streaks[task.kind] = (None, 0)
             if index % 50 == 0 or index == len(tasks):
                 print(
                     f"{model.name} {index}/{len(tasks)} cases",
@@ -413,10 +438,10 @@ def execute(
                 )
     finally:
         model.close()
-    if aborted:
+    if aborted_any:
         print(
-            f"{model.name}: stopped early; rerun with --continue after "
-            "installing the backend to finish this model.",
+            f"{model.name}: some cases were not attempted; rerun with "
+            "--continue after fixing the backend to finish them.",
             file=sys.stderr,
             flush=True,
         )

@@ -91,6 +91,62 @@ def test_numeric_units_and_unanswerable() -> None:
     }
 
 
+def test_paddle_tokenizer_task_does_not_touch_the_image_pipeline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return list(range(len(text)))
+
+        def decode(
+            self, ids: list[int], clean_up_tokenization_spaces: bool = True
+        ) -> str:
+            return "x" * len(ids)
+
+    class FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(*args: object, **kwargs: object) -> FakeTokenizer:
+            return FakeTokenizer()
+
+    class FakeTransformers:
+        AutoTokenizer = FakeAutoTokenizer
+
+    class ExplodingPipeline:
+        def predict(self, image: object) -> list[object]:
+            raise AssertionError("tokenizer must not call the image pipeline")
+
+    class FakePaddleOCR:
+        pass
+
+    FakePaddleOCR.PaddleOCRVL = staticmethod(  # type: ignore[attr-defined]
+        lambda *args, **kwargs: ExplodingPipeline()
+    )
+
+    monkeypatch.setattr(
+        adapters,
+        "fetch_model",
+        lambda spec, offline, **kwargs: tmp_path,
+    )
+    original_import = adapters.importlib.import_module
+
+    def fake_import(name: str) -> object:
+        if name == "transformers":
+            return FakeTransformers
+        if name == "paddleocr":
+            return FakePaddleOCR
+        return original_import(name)
+
+    monkeypatch.setattr(adapters.importlib, "import_module", fake_import)
+    model = adapters.Paddle(
+        {"checkpoint": "x", "revision": "y"},
+        "cpu",
+        SimpleNamespace(offline=True),
+    )
+    assert model.call("tokenizer", None, "اب") == {"tokens": 2, "decoded": "xx"}
+    with pytest.raises(ValueError):
+        model.call("ocr", None, "")
+
+
 def test_cuda_oom_while_loading_reloads_once_on_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -367,6 +423,52 @@ def test_execute_stops_after_three_identical_errors(tmp_path: Path) -> None:
         assert model.calls == 3
         assert all(record["status"] == "error" for record in records.values())
         assert sum("aborted" in record["error"] for record in records.values()) == 3
+    finally:
+        db.close()
+
+
+def test_fail_fast_skips_only_the_failing_task_kind(tmp_path: Path) -> None:
+    pages = []
+    for index in range(4):
+        page = _stored_page()
+        page.id = page.document = f"page-{index}"
+        pages.append(page)
+    tasks = [benchmark.Task(page, "tokenizer", "x", "strict") for page in pages]
+    tasks += [benchmark.Task(page, "ocr") for page in pages]
+    db = benchmark.open_runs(tmp_path / "p.sqlite3", "fp", {"seed": 17})
+
+    class TokenizerBroken:
+        name = "paddleocr-vl"
+        device = "cpu"
+
+        def __init__(self) -> None:
+            self.kinds: list[str] = []
+            self.events: list[dict[str, str]] = []
+
+        def call(self, task: str, image: object, query: str = "") -> dict[str, str]:
+            self.kinds.append(task)
+            if task == "tokenizer":
+                raise IndexError(
+                    "too many indices for array: array is 0-dimensional, but 3 were indexed"
+                )
+            return {"text": "سلام"}
+
+        def close(self) -> None:
+            pass
+
+    try:
+        model = TokenizerBroken()
+        records = benchmark.execute(db, model, tasks, retry=False)
+        assert model.kinds.count("tokenizer") == 3
+        assert model.kinds.count("ocr") == 4
+        assert records[tasks[-1].key]["status"] == "ok"
+        aborted = [
+            record
+            for record in records.values()
+            if record["status"] == "error" and "aborted" in record.get("error", "")
+        ]
+        # Three tokenizer cases ran and failed; the fourth was never attempted.
+        assert len(aborted) == 1
     finally:
         db.close()
 

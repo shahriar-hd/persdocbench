@@ -357,8 +357,27 @@ class Paddle:
             device="gpu:0" if device == "cuda" else "cpu",
         )
         self.np = importlib.import_module("numpy")
+        self.tokenizer: Any = None
+        self.tokenizer_error = "not loaded"
+        try:
+            transformers = importlib.import_module("transformers")
+            self.tokenizer = transformers.AutoTokenizer.from_pretrained(
+                str(local),
+                local_files_only=settings.offline,
+                trust_remote_code=True,
+            )
+        except Exception as exc:
+            self.tokenizer_error = f"{type(exc).__name__}: {exc}"
 
     def call(self, task: str, image: Image.Image | None, query: str) -> dict[str, Any]:
+        if task == "tokenizer":
+            if self.tokenizer is None:
+                raise Unavailable(
+                    f"PaddleOCR-VL tokenizer could not load: {self.tokenizer_error}"
+                )
+            return round_trip(self.tokenizer, query)
+        if image is None:
+            raise ValueError(f"PaddleOCR-VL {task} requires a page image")
         result = next(iter(self.model.predict(self.np.asarray(image)[:, :, ::-1].copy())))
         data = result.json.get("res", result.json)
         parsed = data.get("parsing_res_list", [])
@@ -501,7 +520,9 @@ class Ketab:
             raise Unavailable(f"Ketab OCR {version} weights are missing at {model_path}")
         lines = path / "book" / "lines.onnx"
         reader = importlib.import_module("ketab_ocr").KetabOCR
-        self.model = reader(str(model_path), lines=str(lines) if lines.is_file() else None)
+        self.model = reader(
+            str(model_path), lines=str(lines) if lines.is_file() else None
+        )
 
     def call(self, task: str, image: Image.Image | None, query: str) -> dict[str, Any]:
         if task != "ocr" or image is None:
